@@ -1,0 +1,6 @@
+{
+  "name": "Rosana Díaz López",
+  "description": "A private antique editorial photographic album celebrating quiet moments, memories, and handwritten reflections.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
