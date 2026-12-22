@@ -4,7 +4,6 @@ import { albumRepository } from '../storage/albumRepository';
 import { generateThumbnail } from '../storage/thumbnailGenerator';
 import type {
   AlbumSection,
-  PhotoCoordinates,
   PhotoItem,
   UploadFeedbackMessage,
 } from '../types/album';
@@ -12,17 +11,30 @@ import {
   addPhotoToAlbum,
   checkStorageHeadroom,
   classifyStorageError,
+  clearPhotoExifCoords,
   clearPhotoLocationCoords,
+  clearPhotoManualLocation,
   ensureSingleTrailingEmptyAlbum,
   movePhotoBetweenAlbums,
   removePhotoFromAlbum,
+  reorderAlbums,
   reorderPhotosInAlbum,
   replacePhotoInAlbum,
-  setPhotoLocationCoords,
+  setPhotoManualLocation,
   togglePhotoFavorite,
+  updateAlbumMetadata,
   updateAlbumTitle,
   updatePhotoInAlbum,
+  type AlbumMetadataPatch,
 } from '../utils/albumLogic';
+import { extractExifMetadataFromFile } from '../utils/exifDate';
+import {
+  extractVideoMetadataAndPoster,
+  isSupportedMediaFile,
+  isSupportedVideoMimeOrName,
+  isVideoFile,
+  normalizeVideoMimeType,
+} from '../utils/mediaHelpers';
 import {
   base64ToBlob,
   blobToBase64,
@@ -155,19 +167,22 @@ export function useAlbumStore() {
         let savedCount = 0;
         let failedCount = 0;
         let lastErrorMessage = '';
+        let lastCodecWarning = '';
 
         for (let i = 0; i < total; i++) {
           const file = files[i];
+          const isVideo = isVideoFile(file);
+          const itemWord = isVideo ? 'vídeo' : 'fotografía';
           const label =
             total === 1
-              ? 'Guardando fotografía localmente…'
-              : `Guardando fotografía ${i + 1} de ${total}…`;
+              ? `Guardando ${itemWord} localmente…`
+              : `Guardando archivo ${i + 1} de ${total}…`;
 
           showToast(makeToast('progress', label));
 
-          if (!file.type || !file.type.startsWith('image/')) {
+          if (!isSupportedMediaFile(file)) {
             failedCount += 1;
-            lastErrorMessage = `«${file.name}» no es un formato de imagen compatible.`;
+            lastErrorMessage = `«${file.name}» no es un formato de imagen ni vídeo MP4/MOV compatible.`;
             continue;
           }
 
@@ -178,7 +193,7 @@ export function useAlbumStore() {
               failedCount += 1;
               lastErrorMessage =
                 headroom.reason ??
-                'No queda suficiente espacio en el dispositivo para guardar esta fotografía.';
+                `No queda suficiente espacio en el dispositivo para guardar este ${itemWord}.`;
               continue;
             }
           } catch {
@@ -188,20 +203,22 @@ export function useAlbumStore() {
           const uniqueSuffix = `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`;
           const storageKey = `local-${uniqueSuffix}`;
           const photoId = `photo-${uniqueSuffix}`;
-          const optimisticPreviewUrl = URL.createObjectURL(file);
+          const effectiveMime = isVideo ? normalizeVideoMimeType(file) : file.type || 'image/jpeg';
+          const optimisticPreviewUrl = isVideo ? '' : URL.createObjectURL(file);
           const dateLabel = formatSpanishDateLabel();
 
           const optimisticPhoto: PhotoItem = {
             id: photoId,
             src: optimisticPreviewUrl,
             thumbnailUrl: optimisticPreviewUrl,
-            alt: `Fotografía de ${dateLabel}`,
+            alt: `${isVideo ? 'Vídeo' : 'Fotografía'} de ${dateLabel}`,
             caption: '',
             dateLabel,
             storageKey,
-            mimeType: file.type,
+            mimeType: effectiveMime,
             originalName: file.name,
             byteSize: file.size,
+            mediaType: isVideo ? 'video' : 'image',
             addedAt: Date.now(),
             isSaving: true,
           };
@@ -209,55 +226,122 @@ export function useAlbumStore() {
           syncAlbums((prev) => addPhotoToAlbum(prev, albumId, optimisticPhoto));
 
           try {
-            const generated = await generateThumbnail(file);
-            const committedPhoto: PhotoItem = {
-              ...optimisticPhoto,
-              width: generated.originalWidth,
-              height: generated.originalHeight,
-              isSaving: false,
-            };
+            if (isVideo) {
+              const videoMeta = await extractVideoMetadataAndPoster(file, effectiveMime);
+              if (videoMeta.codecWarning) {
+                lastCodecWarning = videoMeta.codecWarning;
+              }
+              const posterBlob = videoMeta.thumbnailBlob ?? new Blob([], { type: 'image/jpeg' });
+              const committedVideo: PhotoItem = {
+                ...optimisticPhoto,
+                width: videoMeta.width || undefined,
+                height: videoMeta.height || undefined,
+                durationSeconds: videoMeta.durationSeconds,
+                mediaType: 'video',
+                mimeType: effectiveMime,
+                isSaving: false,
+              };
 
-            const nextAlbumsToPersist = updatePhotoInAlbum(
-              albumsRef.current,
-              albumId,
-              photoId,
-              committedPhoto,
-            );
+              const nextAlbumsToPersist = updatePhotoInAlbum(
+                albumsRef.current,
+                albumId,
+                photoId,
+                committedVideo,
+              );
 
-            await albumRepository.commitPhotoAndAlbums(
-              file,
-              storageKey,
-              generated.thumbnailBlob,
-              {
+              await albumRepository.commitPhotoAndAlbums(
+                file,
+                storageKey,
+                posterBlob,
+                {
+                  width: videoMeta.width,
+                  height: videoMeta.height,
+                  thumbWidth: videoMeta.thumbnailWidth,
+                  thumbHeight: videoMeta.thumbnailHeight,
+                },
+                nextAlbumsToPersist,
+              );
+
+              const cachedThumbUrl = videoMeta.thumbnailBlob
+                ? await albumRepository.getThumbnailPhotoUrl(storageKey)
+                : '';
+              const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(storageKey);
+
+              syncAlbums((prev) =>
+                updatePhotoInAlbum(prev, albumId, photoId, {
+                  ...committedVideo,
+                  thumbnailUrl: cachedThumbUrl ?? '',
+                  src: cachedOrigUrl ?? '',
+                  isSaving: false,
+                  loadError: false,
+                }),
+              );
+              savedCount += 1;
+            } else {
+              const [generated, exifMeta] = await Promise.all([
+                generateThumbnail(file),
+                extractExifMetadataFromFile(file),
+              ]);
+              const effectiveDateLabel = exifMeta.capturedAt
+                ? formatSpanishDateLabel(new Date(exifMeta.capturedAt))
+                : dateLabel;
+              const committedPhoto: PhotoItem = {
+                ...optimisticPhoto,
+                dateLabel: effectiveDateLabel,
+                alt: `Fotografía de ${effectiveDateLabel}`,
+                ...(exifMeta.capturedAt ? { capturedAt: exifMeta.capturedAt } : {}),
+                ...(exifMeta.gpsCoords
+                  ? { exifCoords: exifMeta.gpsCoords, locationSource: 'exif' as const }
+                  : {}),
                 width: generated.originalWidth,
                 height: generated.originalHeight,
-                thumbWidth: generated.thumbnailWidth,
-                thumbHeight: generated.thumbnailHeight,
-              },
-              nextAlbumsToPersist,
-            );
-
-            const cachedThumbUrl = await albumRepository.getThumbnailPhotoUrl(storageKey);
-            const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(storageKey);
-
-            syncAlbums((prev) =>
-              updatePhotoInAlbum(prev, albumId, photoId, {
-                ...committedPhoto,
-                thumbnailUrl: cachedThumbUrl ?? optimisticPreviewUrl,
-                src: cachedOrigUrl ?? optimisticPreviewUrl,
+                mediaType: 'image',
                 isSaving: false,
-                loadError: false,
-              }),
-            );
+              };
 
-            if (cachedOrigUrl && cachedOrigUrl !== optimisticPreviewUrl) {
-              albumRepository.revokeTemporaryUrl(optimisticPreviewUrl);
+              const nextAlbumsToPersist = updatePhotoInAlbum(
+                albumsRef.current,
+                albumId,
+                photoId,
+                committedPhoto,
+              );
+
+              await albumRepository.commitPhotoAndAlbums(
+                file,
+                storageKey,
+                generated.thumbnailBlob,
+                {
+                  width: generated.originalWidth,
+                  height: generated.originalHeight,
+                  thumbWidth: generated.thumbnailWidth,
+                  thumbHeight: generated.thumbnailHeight,
+                },
+                nextAlbumsToPersist,
+              );
+
+              const cachedThumbUrl = await albumRepository.getThumbnailPhotoUrl(storageKey);
+              const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(storageKey);
+
+              syncAlbums((prev) =>
+                updatePhotoInAlbum(prev, albumId, photoId, {
+                  ...committedPhoto,
+                  thumbnailUrl: cachedThumbUrl ?? optimisticPreviewUrl,
+                  src: cachedOrigUrl ?? optimisticPreviewUrl,
+                  isSaving: false,
+                  loadError: false,
+                }),
+              );
+
+              if (cachedOrigUrl && cachedOrigUrl !== optimisticPreviewUrl) {
+                albumRepository.revokeTemporaryUrl(optimisticPreviewUrl);
+              }
+              savedCount += 1;
             }
-
-            savedCount += 1;
           } catch (error) {
             syncAlbums((prev) => removePhotoFromAlbum(prev, albumId, photoId));
-            albumRepository.revokeTemporaryUrl(optimisticPreviewUrl);
+            if (optimisticPreviewUrl) {
+              albumRepository.revokeTemporaryUrl(optimisticPreviewUrl);
+            }
 
             const classified = classifyStorageError(error);
             failedCount += 1;
@@ -268,19 +352,19 @@ export function useAlbumStore() {
         if (savedCount > 0 && failedCount === 0) {
           showToast(
             makeToast(
-              'success',
+              lastCodecWarning ? 'warning' : 'success',
               savedCount === 1
-                ? 'Fotografía guardada localmente'
-                : `${savedCount} fotografías guardadas localmente`,
-              'Conservadas de forma privada en este dispositivo.',
+                ? 'Elemento guardado localmente'
+                : `${savedCount} elementos guardados localmente`,
+              lastCodecWarning || 'Conservados de forma privada en este dispositivo.',
             ),
-            3400,
+            lastCodecWarning ? 5200 : 3400,
           );
         } else if (savedCount > 0 && failedCount > 0) {
           showToast(
             makeToast(
               'warning',
-              `${savedCount} guardadas · ${failedCount} no pudieron guardarse`,
+              `${savedCount} guardados · ${failedCount} no pudieron guardarse`,
               lastErrorMessage,
             ),
           );
@@ -289,8 +373,8 @@ export function useAlbumStore() {
             makeToast(
               'error',
               failedCount === 1
-                ? 'No se pudo guardar la fotografía'
-                : `No se pudieron guardar ${failedCount} fotografías`,
+                ? 'No se pudo guardar el archivo'
+                : `No se pudieron guardar ${failedCount} archivos`,
               lastErrorMessage,
             ),
           );
@@ -303,18 +387,24 @@ export function useAlbumStore() {
   const replacePhotoFromFile = useCallback(
     (albumId: string, existingPhoto: PhotoItem, file: File) => {
       uploadQueueRef.current = uploadQueueRef.current.then(async () => {
-        if (!file.type || !file.type.startsWith('image/')) {
+        if (!isSupportedMediaFile(file)) {
           showToast(
             makeToast(
               'error',
-              'No se pudo reemplazar la fotografía',
-              `«${file.name}» no es un formato de imagen compatible.`,
+              'No se pudo reemplazar el archivo',
+              `«${file.name}» no es un formato de imagen ni vídeo MP4/MOV compatible.`,
             ),
           );
           return;
         }
 
-        showToast(makeToast('progress', 'Reemplazando fotografía localmente…'));
+        const isVideo = isVideoFile(file);
+        showToast(
+          makeToast(
+            'progress',
+            isVideo ? 'Reemplazando vídeo localmente…' : 'Reemplazando fotografía localmente…',
+          ),
+        );
 
         try {
           const estimate = await albumRepository.getStorageEstimate();
@@ -337,79 +427,174 @@ export function useAlbumStore() {
         const newStorageKey = `local-${uniqueSuffix}`;
         const dateLabel = formatSpanishDateLabel();
         const previousStorageKey = existingPhoto.storageKey;
+        const effectiveMime = isVideo ? normalizeVideoMimeType(file) : file.type || 'image/jpeg';
 
         try {
-          const generated = await generateThumbnail(file);
-          const tempOrigUrl = URL.createObjectURL(file);
+          if (isVideo) {
+            const videoMeta = await extractVideoMetadataAndPoster(file, effectiveMime);
+            const posterBlob = videoMeta.thumbnailBlob ?? new Blob([], { type: 'image/jpeg' });
+            const replacement: PhotoItem = {
+              id: existingPhoto.id,
+              src: '',
+              thumbnailUrl: '',
+              alt: `Vídeo de ${dateLabel}`,
+              caption: '',
+              dateLabel,
+              ...(existingPhoto.location ? { location: existingPhoto.location } : {}),
+              ...(existingPhoto.exifCoords ? { exifCoords: existingPhoto.exifCoords } : {}),
+              ...(existingPhoto.locationCoords
+                ? { locationCoords: existingPhoto.locationCoords }
+                : {}),
+              ...(existingPhoto.locationSource
+                ? { locationSource: existingPhoto.locationSource }
+                : {}),
+              storageKey: newStorageKey,
+              mimeType: effectiveMime,
+              originalName: file.name,
+              byteSize: file.size,
+              mediaType: 'video',
+              durationSeconds: videoMeta.durationSeconds,
+              width: videoMeta.width || undefined,
+              height: videoMeta.height || undefined,
+              addedAt: Date.now(),
+              isSaving: false,
+              loadError: false,
+            };
 
-          const replacement: PhotoItem = {
-            id: existingPhoto.id,
-            src: tempOrigUrl,
-            thumbnailUrl: tempOrigUrl,
-            alt: `Fotografía de ${dateLabel}`,
-            caption: '',
-            dateLabel,
-            storageKey: newStorageKey,
-            mimeType: file.type,
-            originalName: file.name,
-            byteSize: file.size,
-            width: generated.originalWidth,
-            height: generated.originalHeight,
-            addedAt: Date.now(),
-            isSaving: false,
-            loadError: false,
-          };
+            const nextAlbums = replacePhotoInAlbum(
+              albumsRef.current,
+              albumId,
+              existingPhoto.id,
+              replacement,
+            );
 
-          const nextAlbums = replacePhotoInAlbum(
-            albumsRef.current,
-            albumId,
-            existingPhoto.id,
-            replacement,
-          );
+            await albumRepository.replacePhotoAndAlbums(
+              file,
+              newStorageKey,
+              posterBlob,
+              {
+                width: videoMeta.width,
+                height: videoMeta.height,
+                thumbWidth: videoMeta.thumbnailWidth,
+                thumbHeight: videoMeta.thumbnailHeight,
+              },
+              nextAlbums,
+              previousStorageKey,
+            );
 
-          await albumRepository.replacePhotoAndAlbums(
-            file,
-            newStorageKey,
-            generated.thumbnailBlob,
-            {
+            const cachedThumbUrl = videoMeta.thumbnailBlob
+              ? await albumRepository.getThumbnailPhotoUrl(newStorageKey)
+              : '';
+            const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(newStorageKey);
+
+            syncAlbums(() =>
+              replacePhotoInAlbum(albumsRef.current, albumId, existingPhoto.id, {
+                ...replacement,
+                thumbnailUrl: cachedThumbUrl ?? '',
+                src: cachedOrigUrl ?? '',
+              }),
+            );
+
+            showToast(
+              makeToast(
+                videoMeta.codecWarning ? 'warning' : 'success',
+                'Vídeo reemplazado',
+                videoMeta.codecWarning || 'Se ha conservado su posición en el álbum.',
+              ),
+              videoMeta.codecWarning ? 5200 : 3200,
+            );
+          } else {
+            const [generated, exifMeta] = await Promise.all([
+              generateThumbnail(file),
+              extractExifMetadataFromFile(file),
+            ]);
+            const effectiveDateLabel = exifMeta.capturedAt
+              ? formatSpanishDateLabel(new Date(exifMeta.capturedAt))
+              : dateLabel;
+            const tempOrigUrl = URL.createObjectURL(file);
+
+            const replacement: PhotoItem = {
+              id: existingPhoto.id,
+              src: tempOrigUrl,
+              thumbnailUrl: tempOrigUrl,
+              alt: `Fotografía de ${effectiveDateLabel}`,
+              caption: '',
+              dateLabel: effectiveDateLabel,
+              ...(exifMeta.capturedAt ? { capturedAt: exifMeta.capturedAt } : {}),
+              ...(existingPhoto.location ? { location: existingPhoto.location } : {}),
+              ...(existingPhoto.locationCoords
+                ? { locationCoords: existingPhoto.locationCoords }
+                : {}),
+              ...(exifMeta.gpsCoords
+                ? { exifCoords: exifMeta.gpsCoords, locationSource: 'exif' as const }
+                : existingPhoto.exifCoords
+                  ? { exifCoords: existingPhoto.exifCoords, locationSource: 'exif' as const }
+                  : existingPhoto.locationSource
+                    ? { locationSource: existingPhoto.locationSource }
+                    : {}),
+              storageKey: newStorageKey,
+              mimeType: effectiveMime,
+              originalName: file.name,
+              byteSize: file.size,
+              mediaType: 'image',
               width: generated.originalWidth,
               height: generated.originalHeight,
-              thumbWidth: generated.thumbnailWidth,
-              thumbHeight: generated.thumbnailHeight,
-            },
-            nextAlbums,
-            previousStorageKey,
-          );
+              addedAt: Date.now(),
+              isSaving: false,
+              loadError: false,
+            };
 
-          const cachedThumbUrl = await albumRepository.getThumbnailPhotoUrl(newStorageKey);
-          const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(newStorageKey);
+            const nextAlbums = replacePhotoInAlbum(
+              albumsRef.current,
+              albumId,
+              existingPhoto.id,
+              replacement,
+            );
 
-          syncAlbums(() =>
-            replacePhotoInAlbum(albumsRef.current, albumId, existingPhoto.id, {
-              ...replacement,
-              thumbnailUrl: cachedThumbUrl ?? tempOrigUrl,
-              src: cachedOrigUrl ?? tempOrigUrl,
-            }),
-          );
+            await albumRepository.replacePhotoAndAlbums(
+              file,
+              newStorageKey,
+              generated.thumbnailBlob,
+              {
+                width: generated.originalWidth,
+                height: generated.originalHeight,
+                thumbWidth: generated.thumbnailWidth,
+                thumbHeight: generated.thumbnailHeight,
+              },
+              nextAlbums,
+              previousStorageKey,
+            );
 
-          if (cachedOrigUrl && cachedOrigUrl !== tempOrigUrl) {
-            albumRepository.revokeTemporaryUrl(tempOrigUrl);
+            const cachedThumbUrl = await albumRepository.getThumbnailPhotoUrl(newStorageKey);
+            const cachedOrigUrl = await albumRepository.getOriginalPhotoUrl(newStorageKey);
+
+            syncAlbums(() =>
+              replacePhotoInAlbum(albumsRef.current, albumId, existingPhoto.id, {
+                ...replacement,
+                thumbnailUrl: cachedThumbUrl ?? tempOrigUrl,
+                src: cachedOrigUrl ?? tempOrigUrl,
+              }),
+            );
+
+            if (cachedOrigUrl && cachedOrigUrl !== tempOrigUrl) {
+              albumRepository.revokeTemporaryUrl(tempOrigUrl);
+            }
+
+            showToast(
+              makeToast(
+                'success',
+                'Fotografía reemplazada',
+                'Se ha conservado su posición en el álbum.',
+              ),
+              3200,
+            );
           }
-
-          showToast(
-            makeToast(
-              'success',
-              'Fotografía reemplazada',
-              'Se ha conservado su posición en el álbum.',
-            ),
-            3200,
-          );
         } catch (error) {
           const classified = classifyStorageError(error);
           showToast(
             makeToast(
               'error',
-              'No se pudo reemplazar la fotografía',
+              'No se pudo reemplazar el archivo',
               classified.message,
             ),
           );
@@ -457,6 +642,50 @@ export function useAlbumStore() {
           makeToast('error', 'No se pudo guardar el título', classified.message),
         );
       });
+    },
+    [showToast, syncAlbums],
+  );
+
+  const updateAlbumDetails = useCallback(
+    async (albumId: string, patch: AlbumMetadataPatch) => {
+      const previous = albumsRef.current;
+      const next = syncAlbums((prev) => updateAlbumMetadata(prev, albumId, patch));
+      try {
+        await albumRepository.saveAlbums(next);
+        showToast(makeToast('success', 'Álbum actualizado'), 2200);
+      } catch (error) {
+        albumsRef.current = previous;
+        setAlbums(previous);
+        const classified = classifyStorageError(error);
+        showToast(
+          makeToast('error', 'No se pudieron guardar los cambios', classified.message),
+        );
+      }
+    },
+    [showToast, syncAlbums],
+  );
+
+  const moveAlbum = useCallback(
+    async (fromIndex: number, toIndex: number) => {
+      if (fromIndex === toIndex) {
+        return;
+      }
+      const previous = albumsRef.current;
+      const next = syncAlbums((prev) => reorderAlbums(prev, fromIndex, toIndex));
+      if (next === previous) {
+        return;
+      }
+      try {
+        await albumRepository.saveAlbums(next);
+        showToast(makeToast('success', 'Orden de álbumes guardado'), 2200);
+      } catch (error) {
+        albumsRef.current = previous;
+        setAlbums(previous);
+        const classified = classifyStorageError(error);
+        showToast(
+          makeToast('error', 'No se pudo guardar el nuevo orden', classified.message),
+        );
+      }
     },
     [showToast, syncAlbums],
   );
@@ -512,28 +741,6 @@ export function useAlbumStore() {
     return url ?? photo.src;
   }, []);
 
-  const resolveOriginalPhotoBlob = useCallback(async (photo: PhotoItem): Promise<Blob | null> => {
-    if (photo.storageKey) {
-      const rec = await albumRepository.getOriginalPhotoRecord(photo.storageKey);
-      if (rec?.blob) {
-        return rec.blob;
-      }
-    }
-    const fallbackSrc = photo.src || photo.thumbnailUrl;
-    if (!fallbackSrc) {
-      return null;
-    }
-    try {
-      const res = await fetch(fallbackSrc);
-      if (!res.ok) {
-        return null;
-      }
-      return await res.blob();
-    } catch {
-      return null;
-    }
-  }, []);
-
   const toggleFavorite = useCallback(
     async (albumId: string, photoId: string) => {
       const previous = albumsRef.current;
@@ -567,34 +774,6 @@ export function useAlbumStore() {
     [showToast, syncAlbums],
   );
 
-  const savePhotoLocation = useCallback(
-    async (albumId: string, photoId: string, coords: PhotoCoordinates) => {
-      const previous = albumsRef.current;
-      const next = syncAlbums((prev) =>
-        setPhotoLocationCoords(prev, albumId, photoId, coords),
-      );
-      try {
-        await albumRepository.saveAlbums(next);
-        showToast(
-          makeToast(
-            'success',
-            'Ubicación guardada localmente',
-            'Toca el marcador dorado debajo de la fotografía para abrirla en Google Maps.',
-          ),
-          3200,
-        );
-      } catch (error) {
-        albumsRef.current = previous;
-        setAlbums(previous);
-        const classified = classifyStorageError(error);
-        showToast(
-          makeToast('error', 'No se pudo guardar la ubicación', classified.message),
-        );
-      }
-    },
-    [showToast, syncAlbums],
-  );
-
   const removePhotoLocation = useCallback(
     async (albumId: string, photoId: string) => {
       const previous = albumsRef.current;
@@ -602,7 +781,7 @@ export function useAlbumStore() {
       try {
         await albumRepository.saveAlbums(next);
         showToast(
-          makeToast('success', 'Ubicación eliminada de esta fotografía'),
+          makeToast('success', 'Coordenadas anteriores eliminadas de este elemento'),
           2600,
         );
       } catch (error) {
@@ -610,7 +789,80 @@ export function useAlbumStore() {
         setAlbums(previous);
         const classified = classifyStorageError(error);
         showToast(
-          makeToast('error', 'No se pudo quitar la ubicación', classified.message),
+          makeToast('error', 'No se pudieron quitar las coordenadas', classified.message),
+        );
+      }
+    },
+    [showToast, syncAlbums],
+  );
+
+  const removePhotoExifLocation = useCallback(
+    async (albumId: string, photoId: string) => {
+      const previous = albumsRef.current;
+      const next = syncAlbums((prev) => clearPhotoExifCoords(prev, albumId, photoId));
+      try {
+        await albumRepository.saveAlbums(next);
+        showToast(
+          makeToast('success', 'Ubicación original (EXIF) eliminada de esta fotografía'),
+          2600,
+        );
+      } catch (error) {
+        albumsRef.current = previous;
+        setAlbums(previous);
+        const classified = classifyStorageError(error);
+        showToast(
+          makeToast('error', 'No se pudo quitar la ubicación EXIF', classified.message),
+        );
+      }
+    },
+    [showToast, syncAlbums],
+  );
+
+  const savePhotoManualLocation = useCallback(
+    async (albumId: string, photoId: string, location: string) => {
+      const previous = albumsRef.current;
+      const next = syncAlbums((prev) =>
+        setPhotoManualLocation(prev, albumId, photoId, location),
+      );
+      try {
+        await albumRepository.saveAlbums(next);
+        showToast(
+          makeToast(
+            'success',
+            location.trim() ? 'Lugar guardado localmente' : 'Lugar eliminado de esta fotografía',
+          ),
+          2600,
+        );
+      } catch (error) {
+        albumsRef.current = previous;
+        setAlbums(previous);
+        const classified = classifyStorageError(error);
+        showToast(
+          makeToast('error', 'No se pudo guardar el lugar', classified.message),
+        );
+      }
+    },
+    [showToast, syncAlbums],
+  );
+
+  const removePhotoManualLocation = useCallback(
+    async (albumId: string, photoId: string) => {
+      const previous = albumsRef.current;
+      const next = syncAlbums((prev) =>
+        clearPhotoManualLocation(prev, albumId, photoId),
+      );
+      try {
+        await albumRepository.saveAlbums(next);
+        showToast(
+          makeToast('success', 'Lugar eliminado de esta fotografía'),
+          2600,
+        );
+      } catch (error) {
+        albumsRef.current = previous;
+        setAlbums(previous);
+        const classified = classifyStorageError(error);
+        showToast(
+          makeToast('error', 'No se pudo quitar el lugar', classified.message),
         );
       }
     },
@@ -622,7 +874,7 @@ export function useAlbumStore() {
       scope: BackupScope,
       password: string,
       selectedPhotoIds?: Set<string>,
-      options?: { chapterId?: string; includeLocations?: boolean },
+      options?: { includeLocations?: boolean; includeVideos?: boolean },
     ): Promise<{ blob: Blob; filename: string; photoCount: number }> => {
       const scopedAlbums = filterAlbumsForBackupScope(
         albumsRef.current,
@@ -632,7 +884,7 @@ export function useAlbumStore() {
       );
       const photoCount = scopedAlbums.reduce((sum, a) => sum + a.photos.length, 0);
       if (photoCount === 0) {
-        throw new Error('No hay fotografías seleccionadas para exportar.');
+        throw new Error('No hay fotografías ni vídeos seleccionados para exportar.');
       }
 
       const blobs: Record<string, BackupBlobEntry> = {};
@@ -690,28 +942,42 @@ export function useAlbumStore() {
 
       for (const item of plan.blobsToImport) {
         const mimeType = item.entry.mimeType || 'image/jpeg';
+        const isVideo = isSupportedVideoMimeOrName(mimeType, item.entry.originalName);
         const restoredBlob = base64ToBlob(item.entry.base64, mimeType);
         const restoredFile = new File(
           [restoredBlob],
-          item.entry.originalName || `${item.newStorageKey}.jpg`,
+          item.entry.originalName || `${item.newStorageKey}.${isVideo ? 'mp4' : 'jpg'}`,
           { type: mimeType },
         );
 
-        let thumbnailBlob: Blob = restoredBlob;
+        let thumbnailBlob: Blob = isVideo
+          ? new Blob([], { type: 'image/jpeg' })
+          : restoredBlob;
         let width = item.entry.width ?? 0;
         let height = item.entry.height ?? 0;
         let thumbWidth = width;
         let thumbHeight = height;
 
         try {
-          const generated = await generateThumbnail(restoredFile);
-          thumbnailBlob = generated.thumbnailBlob;
-          width = generated.originalWidth || width;
-          height = generated.originalHeight || height;
-          thumbWidth = generated.thumbnailWidth || width;
-          thumbHeight = generated.thumbnailHeight || height;
+          if (isVideo) {
+            const meta = await extractVideoMetadataAndPoster(restoredBlob, mimeType);
+            if (meta.thumbnailBlob) {
+              thumbnailBlob = meta.thumbnailBlob;
+            }
+            width = meta.width || width;
+            height = meta.height || height;
+            thumbWidth = meta.thumbnailWidth || 0;
+            thumbHeight = meta.thumbnailHeight || 0;
+          } else {
+            const generated = await generateThumbnail(restoredFile);
+            thumbnailBlob = generated.thumbnailBlob;
+            width = generated.originalWidth || width;
+            height = generated.originalHeight || height;
+            thumbWidth = generated.thumbnailWidth || width;
+            thumbHeight = generated.thumbnailHeight || height;
+          }
         } catch {
-          // Si un formato no admite recorte en canvas, conservamos el original como miniatura.
+          // Si un formato no admite extracción en canvas, conservamos el archivo original intacto.
         }
 
         newBlobs.push({
@@ -763,14 +1029,17 @@ export function useAlbumStore() {
     replacePhotoFromFile,
     movePhotoToAlbum,
     renameAlbum,
+    updateAlbumDetails,
+    moveAlbum,
     deletePhoto,
     reorderPhotos,
     toggleFavorite,
-    savePhotoLocation,
     removePhotoLocation,
+    removePhotoExifLocation,
+    savePhotoManualLocation,
+    removePhotoManualLocation,
     exportEncryptedBackup,
     restoreEncryptedBackup,
     resolveOriginalPhotoUrl,
-    resolveOriginalPhotoBlob,
   };
 }

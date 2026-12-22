@@ -14,10 +14,10 @@ export function SaveFeedbackToast({ message, onDismiss }: SaveFeedbackToastProps
   const isError = message.tone === 'error' || message.tone === 'warning';
   const borderClass =
     message.tone === 'error'
-      ? 'border-[#b96858]/55'
+      ? 'border-danger-border/55'
       : message.tone === 'warning'
-        ? 'border-[#c89f54]/55'
-        : 'border-[#c2a266]/35';
+        ? 'border-warning/55'
+        : 'border-accent/35';
 
   return (
     <div
@@ -28,14 +28,14 @@ export function SaveFeedbackToast({ message, onDismiss }: SaveFeedbackToastProps
       <div
         role={isError ? 'alert' : 'status'}
         aria-live={isError ? 'assertive' : 'polite'}
-        className={`pointer-events-auto flex w-full max-w-[420px] items-start justify-between gap-4 border ${borderClass} bg-[#0e0d0b]/96 px-4 py-3 text-[#f2ebdc] shadow-[0_14px_38px_rgba(0,0,0,0.72)] backdrop-blur-sm animate-toast-in`}
+        className={`pointer-events-auto flex w-full max-w-[420px] items-start justify-between gap-4 border ${borderClass} bg-surface/96 px-4 py-3 text-ink shadow-[0_14px_38px_var(--theme-shadow)] backdrop-blur-sm animate-toast-in`}
       >
         <div className="min-w-0 flex-1">
-          <p className="font-editorial text-[15.5px] leading-snug tracking-[0.015em] text-[#f2ebdc]">
+          <p className="font-editorial text-[15.5px] leading-snug tracking-[0.015em] text-ink">
             {message.text}
           </p>
           {message.detail && (
-            <p className="mt-0.5 font-editorial text-[13.5px] leading-snug text-[#a99f8c]">
+            <p className="mt-0.5 font-editorial text-[13.5px] leading-snug text-ink-muted">
               {message.detail}
             </p>
           )}
@@ -46,7 +46,7 @@ export function SaveFeedbackToast({ message, onDismiss }: SaveFeedbackToastProps
             type="button"
             onClick={onDismiss}
             aria-label="Cerrar notificación"
-            className="press-feedback -mr-1 -mt-1 inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center text-[#a19784] hover:text-[#f2ebdc] focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-[#c2a266]"
+            className="press-feedback -mr-1 -mt-1 inline-flex min-h-[36px] min-w-[36px] shrink-0 items-center justify-center text-ink-muted hover:text-ink focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             <X className="h-4 w-4 stroke-[1.5]" aria-hidden="true" />
           </button>

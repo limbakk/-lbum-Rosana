@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es" class="bg-[#060605] text-[#f2ebdc]">
+<html lang="es" data-theme="black-gold">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -12,6 +12,24 @@
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <title>Rosana Díaz López</title>
+    <script>
+      (function () {
+        try {
+          var valid = { 'black-gold': '#060605', 'cream-sand': '#f4ede0', 'natural-green': '#0e1a15', 'burgundy-rose': '#1c0d12' };
+          var raw = localStorage.getItem('rosana_app_preferences_v2');
+          var theme = 'black-gold';
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.theme === 'string' && valid[parsed.theme]) {
+              theme = parsed.theme;
+            }
+          }
+          document.documentElement.dataset.theme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', valid[theme]);
+        } catch (e) {}
+      })();
+    </script>
     <meta
       name="description"
       content="Un álbum fotográfico privado de estética editorial antigua que celebra momentos tranquilos, recuerdos y reflexiones manuscritas."
@@ -26,11 +44,11 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=La+Belle+Aurore&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=EB+Garamond:ital,wght@0,400;0,500;1,400;1,500&display=swap"
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#060605] text-[#f2ebdc] antialiased selection:bg-[#b89758]/30 selection:text-[#f8f3e8]">
+  <body class="bg-canvas text-ink antialiased selection:bg-accent/30 selection:text-ink">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

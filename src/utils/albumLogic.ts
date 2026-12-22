@@ -15,7 +15,7 @@ export function createEmptyAlbumSection(
   return {
     id: `album-draft-${uniqueId}`,
     title: '',
-    subtitle: 'Un capítulo tranquilo esperando su primera fotografía',
+    subtitle: 'Un espacio tranquilo esperando su primera fotografía',
     photos: [],
     createdAt: now,
     isDraftSlot: true,
@@ -118,7 +118,8 @@ export function addPhotoToAlbum(
       title: resolvedTitle,
       subtitle:
         album.isDraftSlot &&
-        (album.subtitle === 'Un capítulo tranquilo esperando su primera fotografía' ||
+        (album.subtitle === 'Un espacio tranquilo esperando su primera fotografía' ||
+          album.subtitle === 'Un capítulo tranquilo esperando su primera fotografía' ||
           album.subtitle === 'A quiet chapter waiting for its first photograph')
           ? 'Añadido a tu colección privada'
           : album.subtitle,
@@ -225,7 +226,8 @@ export function movePhotoBetweenAlbums(
       title: resolvedTitle,
       subtitle:
         album.isDraftSlot &&
-        (album.subtitle === 'Un capítulo tranquilo esperando su primera fotografía' ||
+        (album.subtitle === 'Un espacio tranquilo esperando su primera fotografía' ||
+          album.subtitle === 'Un capítulo tranquilo esperando su primera fotografía' ||
           album.subtitle === 'A quiet chapter waiting for its first photograph')
           ? 'Añadido a tu colección privada'
           : album.subtitle,
@@ -300,6 +302,286 @@ export function updateAlbumTitle(
   );
 }
 
+export function parseAlbumPeriod(
+  album: Pick<AlbumSection, 'season' | 'year' | 'yearLabel'>,
+): { season: string; year: string } {
+  if (album.season !== undefined || album.year !== undefined) {
+    return {
+      season: album.season ?? '',
+      year: album.year ?? '',
+    };
+  }
+  const raw = (album.yearLabel ?? '').trim();
+  if (!raw) {
+    return { season: '', year: '' };
+  }
+  const parts = raw.split('·').map((part) => part.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    return { season: parts[0], year: parts.slice(1).join(' · ') };
+  }
+  if (/^\d{4}(\s*[-–]\s*\d{4})?$/.test(parts[0])) {
+    return { season: '', year: parts[0] };
+  }
+  return { season: parts[0], year: '' };
+}
+
+export function formatAlbumPeriodLabel(
+  season?: string,
+  year?: string,
+  fallbackYearLabel?: string,
+): string {
+  const cleanSeason = (season ?? '').trim();
+  const cleanYear = (year ?? '').trim();
+  if (cleanSeason && cleanYear) {
+    return `${cleanSeason} · ${cleanYear}`;
+  }
+  if (cleanSeason) {
+    return cleanSeason;
+  }
+  if (cleanYear) {
+    return cleanYear;
+  }
+  if (season === undefined && year === undefined) {
+    return (fallbackYearLabel ?? '').trim();
+  }
+  return '';
+}
+
+export interface AlbumMetadataPatch {
+  title?: string;
+  location?: string;
+  subtitle?: string;
+}
+
+const SPANISH_MONTHS: Record<string, number> = {
+  enero: 0,
+  febrero: 1,
+  marzo: 2,
+  abril: 3,
+  mayo: 4,
+  junio: 5,
+  julio: 6,
+  agosto: 7,
+  septiembre: 8,
+  setiembre: 8,
+  octubre: 9,
+  noviembre: 10,
+  diciembre: 11,
+};
+
+export function getSpanishSeasonFromMonth(monthIndex: number): string {
+  const m = ((monthIndex % 12) + 12) % 12;
+  if (m >= 2 && m <= 4) {
+    return 'Primavera';
+  }
+  if (m >= 5 && m <= 7) {
+    return 'Verano';
+  }
+  if (m >= 8 && m <= 10) {
+    return 'Otoño';
+  }
+  return 'Invierno';
+}
+
+export function formatSpanishSeasonYear(timestamp: number): string {
+  const d = new Date(timestamp);
+  if (Number.isNaN(d.getTime())) {
+    return '';
+  }
+  return `${getSpanishSeasonFromMonth(d.getMonth())} · ${d.getFullYear()}`;
+}
+
+export function parseSpanishDateLabelToTimestamp(
+  dateLabel?: string,
+): number | null {
+  if (!dateLabel) {
+    return null;
+  }
+  const normalized = dateLabel.trim().toLowerCase();
+  const match = normalized.match(/^([a-záéíóúñ]+)(?:\s+de)?\s+(\d{4})$/);
+  if (!match) {
+    return null;
+  }
+  const monthIndex = SPANISH_MONTHS[match[1]];
+  const year = Number(match[2]);
+  if (monthIndex === undefined || year < 1850 || year > 2150) {
+    return null;
+  }
+  return new Date(year, monthIndex, 15, 12, 0, 0).getTime();
+}
+
+export function resolvePhotoEffectiveTimestamp(
+  photo: Pick<PhotoItem, 'capturedAt' | 'dateLabel' | 'addedAt'>,
+): number | null {
+  if (typeof photo.capturedAt === 'number' && Number.isFinite(photo.capturedAt) && photo.capturedAt > 0) {
+    return photo.capturedAt;
+  }
+  const fromLabel = parseSpanishDateLabelToTimestamp(photo.dateLabel);
+  if (fromLabel !== null) {
+    return fromLabel;
+  }
+  if (typeof photo.addedAt === 'number' && Number.isFinite(photo.addedAt) && photo.addedAt > 0) {
+    return photo.addedAt;
+  }
+  return null;
+}
+
+/**
+ * Calcula automáticamente la estación y el año del álbum a partir de la fecha
+ * más reciente entre sus fotografías (priorizando EXIF `capturedAt`, luego
+ * `dateLabel` en español y finalmente `addedAt`).
+ */
+export function deriveAlbumPeriodLabel(
+  album: Pick<AlbumSection, 'photos' | 'yearLabel'>,
+): string {
+  let latestTimestamp: number | null = null;
+  for (const photo of album.photos) {
+    const candidate = resolvePhotoEffectiveTimestamp(photo);
+    if (candidate !== null && (latestTimestamp === null || candidate > latestTimestamp)) {
+      latestTimestamp = candidate;
+    }
+  }
+  if (latestTimestamp !== null) {
+    return formatSpanishSeasonYear(latestTimestamp);
+  }
+  return (album.yearLabel ?? '').trim();
+}
+
+/**
+ * Actualiza los metadatos editables de un álbum (título, ubicación y descripción)
+ * sin alterar fechas, temporadas ni fotografías existentes.
+ */
+export function updateAlbumMetadata(
+  albums: AlbumSection[],
+  albumId: string,
+  patch: AlbumMetadataPatch,
+): AlbumSection[] {
+  return albums.map((album) => {
+    if (album.id !== albumId) {
+      return album;
+    }
+    return {
+      ...album,
+      title: patch.title !== undefined ? patch.title.trim() : album.title,
+      location: patch.location !== undefined ? patch.location.trim() : album.location,
+      subtitle: patch.subtitle !== undefined ? patch.subtitle.trim() : album.subtitle,
+    };
+  });
+}
+
+/**
+ * Reordena álbumes con contenido manteniendo siempre el álbum vacío al final.
+ */
+export function reorderAlbums(
+  albums: AlbumSection[],
+  fromIndex: number,
+  toIndex: number,
+): AlbumSection[] {
+  const hasTrailingDraft =
+    albums.length > 0 &&
+    albums[albums.length - 1].photos.length === 0 &&
+    Boolean(albums[albums.length - 1].isDraftSlot);
+  const movableCount = hasTrailingDraft ? albums.length - 1 : albums.length;
+
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= movableCount ||
+    toIndex >= movableCount ||
+    fromIndex === toIndex
+  ) {
+    return albums;
+  }
+
+  const next = [...albums];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+
+  return next.map((album, idx) => ({
+    ...album,
+    order: idx,
+  }));
+}
+
+/**
+ * Resuelve el índice exacto de la última fotografía vista en el visor,
+ * priorizando su identidad estable (`photoId`) y recurriendo al índice guardado.
+ */
+export function resolveLastViewedPhotoIndex(
+  photos: Pick<PhotoItem, 'id'>[],
+  lastViewedPhotoId: string | null | undefined,
+  fallbackIndex: number,
+): number {
+  if (photos.length === 0) {
+    return 0;
+  }
+  if (lastViewedPhotoId) {
+    const foundIndex = photos.findIndex((photo) => photo.id === lastViewedPhotoId);
+    if (foundIndex >= 0) {
+      return foundIndex;
+    }
+  }
+  return Math.min(Math.max(0, Math.floor(fallbackIndex)), photos.length - 1);
+}
+
+/**
+ * Calcula el `scrollLeft` horizontal óptimo para restaurar la última fotografía vista
+ * sin saltos innecesarios ni parpadeos cuando ya está visible en el carrusel.
+ */
+export function computeScrollLeftToRevealItem(
+  currentScrollLeft: number,
+  viewportWidth: number,
+  contentScrollWidth: number,
+  itemLeft: number,
+  itemWidth: number,
+  padding: number = 20,
+): number {
+  const maxScroll = Math.max(0, contentScrollWidth - viewportWidth);
+  if (maxScroll <= 0) {
+    return 0;
+  }
+  const safeLeft = Math.max(0, currentScrollLeft);
+  const visibleLeft = safeLeft + padding;
+  const visibleRight = safeLeft + viewportWidth - padding;
+  const itemRight = itemLeft + itemWidth;
+
+  let target = safeLeft;
+  if (itemWidth >= viewportWidth - padding * 2) {
+    target = itemLeft - padding;
+  } else if (itemLeft < visibleLeft) {
+    target = itemLeft - padding;
+  } else if (itemRight > visibleRight) {
+    target = itemRight - viewportWidth + padding;
+  }
+
+  return Math.round(Math.min(maxScroll, Math.max(0, target)));
+}
+
+/**
+ * Calcula el `scrollLeft` horizontal que centra la fotografía o vídeo seleccionado
+ * en pantalla al cerrar el visor, acotando con seguridad a los límites del carrusel.
+ */
+export function computeScrollLeftToCenterItem(
+  currentScrollLeft: number,
+  viewportWidth: number,
+  contentScrollWidth: number,
+  itemLeft: number,
+  itemWidth: number,
+): number {
+  const maxScroll = Math.max(0, contentScrollWidth - viewportWidth);
+  if (maxScroll <= 0 || viewportWidth <= 0) {
+    return 0;
+  }
+  const safeItemWidth = Math.max(0, itemWidth);
+  const rawTarget = itemLeft + safeItemWidth / 2 - viewportWidth / 2;
+  const clamped = Math.round(Math.min(maxScroll, Math.max(0, rawTarget)));
+  const safeCurrent = Math.max(0, currentScrollLeft);
+  if (Math.abs(clamped - safeCurrent) <= 2) {
+    return Math.round(safeCurrent);
+  }
+  return clamped;
+}
+
 /**
  * Elimina URLs temporales `blob:` y banderas en vuelo antes de guardar metadatos
  * en IndexedDB, conservando las claves `storageKey` y las rutas semilla.
@@ -322,6 +604,16 @@ export function sanitizeAlbumsForStorage(albums: AlbumSection[]): AlbumSection[]
         };
         if (photo.dateLabel) clean.dateLabel = photo.dateLabel;
         if (photo.location) clean.location = photo.location;
+        if (photo.exifCoords) {
+          clean.exifCoords = {
+            latitude: photo.exifCoords.latitude,
+            longitude: photo.exifCoords.longitude,
+            capturedAt: photo.exifCoords.capturedAt,
+            ...(typeof photo.exifCoords.accuracy === 'number'
+              ? { accuracy: photo.exifCoords.accuracy }
+              : {}),
+          };
+        }
         if (photo.locationCoords) {
           clean.locationCoords = {
             latitude: photo.locationCoords.latitude,
@@ -332,6 +624,9 @@ export function sanitizeAlbumsForStorage(albums: AlbumSection[]): AlbumSection[]
               : {}),
           };
         }
+        if (photo.locationSource) {
+          clean.locationSource = photo.locationSource;
+        }
         if (photo.isFavorite) {
           clean.isFavorite = true;
           if (typeof photo.favoritedAt === 'number') {
@@ -339,11 +634,20 @@ export function sanitizeAlbumsForStorage(albums: AlbumSection[]): AlbumSection[]
           }
         }
         if (photo.storageKey) clean.storageKey = photo.storageKey;
+        if (photo.mediaType === 'video' || photo.mediaType === 'image') {
+          clean.mediaType = photo.mediaType;
+        }
+        if (typeof photo.durationSeconds === 'number' && Number.isFinite(photo.durationSeconds)) {
+          clean.durationSeconds = photo.durationSeconds;
+        }
         if (photo.mimeType) clean.mimeType = photo.mimeType;
         if (photo.originalName) clean.originalName = photo.originalName;
         if (typeof photo.byteSize === 'number') clean.byteSize = photo.byteSize;
         if (typeof photo.width === 'number') clean.width = photo.width;
         if (typeof photo.height === 'number') clean.height = photo.height;
+        if (typeof photo.capturedAt === 'number' && Number.isFinite(photo.capturedAt)) {
+          clean.capturedAt = photo.capturedAt;
+        }
         return clean;
       }),
   }));
@@ -725,6 +1029,79 @@ export function extractFavoritePhotos(albums: AlbumSection[]): FavoritePhotoEntr
   });
 }
 
+export function resolvePhotoLocationSource(
+  photo: Pick<PhotoItem, 'exifCoords' | 'locationCoords' | 'location' | 'locationSource'>,
+): 'exif' | 'device' | 'manual' | null {
+  if (photo.exifCoords) {
+    return 'exif';
+  }
+  if (photo.locationCoords) {
+    return photo.locationSource === 'exif' ? 'exif' : 'device';
+  }
+  if (photo.location && photo.location.trim().length > 0) {
+    return 'manual';
+  }
+  return null;
+}
+
+export function resolvePreferredPhotoCoords(
+  photo: Pick<PhotoItem, 'exifCoords' | 'locationCoords'>,
+): PhotoItem['locationCoords'] | undefined {
+  return photo.exifCoords ?? photo.locationCoords;
+}
+
+function withDerivedLocationSource(photo: PhotoItem): PhotoItem {
+  const source = resolvePhotoLocationSource(photo);
+  if (source) {
+    return { ...photo, locationSource: source };
+  }
+  const { locationSource: _removed, ...rest } = photo;
+  return rest;
+}
+
+export function setPhotoExifCoords(
+  albums: AlbumSection[],
+  albumId: string,
+  photoId: string,
+  coords: NonNullable<PhotoItem['exifCoords']>,
+): AlbumSection[] {
+  return albums.map((album) => {
+    if (album.id !== albumId) {
+      return album;
+    }
+    return {
+      ...album,
+      photos: album.photos.map((photo) =>
+        photo.id === photoId
+          ? withDerivedLocationSource({ ...photo, exifCoords: coords })
+          : photo,
+      ),
+    };
+  });
+}
+
+export function clearPhotoExifCoords(
+  albums: AlbumSection[],
+  albumId: string,
+  photoId: string,
+): AlbumSection[] {
+  return albums.map((album) => {
+    if (album.id !== albumId) {
+      return album;
+    }
+    return {
+      ...album,
+      photos: album.photos.map((photo) => {
+        if (photo.id !== photoId) {
+          return photo;
+        }
+        const { exifCoords: _removed, locationSource: _prevSource, ...rest } = photo;
+        return withDerivedLocationSource(rest);
+      }),
+    };
+  });
+}
+
 export function setPhotoLocationCoords(
   albums: AlbumSection[],
   albumId: string,
@@ -738,7 +1115,13 @@ export function setPhotoLocationCoords(
     return {
       ...album,
       photos: album.photos.map((photo) =>
-        photo.id === photoId ? { ...photo, locationCoords: coords } : photo,
+        photo.id === photoId
+          ? withDerivedLocationSource({
+              ...photo,
+              locationCoords: coords,
+              locationSource: photo.exifCoords ? 'exif' : 'device',
+            })
+          : photo,
       ),
     };
   });
@@ -760,9 +1143,44 @@ export function clearPhotoLocationCoords(
           return photo;
         }
         const { locationCoords: _removed, ...rest } = photo;
-        return rest;
+        return withDerivedLocationSource(rest);
       }),
     };
   });
+}
+
+export function setPhotoManualLocation(
+  albums: AlbumSection[],
+  albumId: string,
+  photoId: string,
+  location: string,
+): AlbumSection[] {
+  const cleaned = location.trim();
+  return albums.map((album) => {
+    if (album.id !== albumId) {
+      return album;
+    }
+    return {
+      ...album,
+      photos: album.photos.map((photo) => {
+        if (photo.id !== photoId) {
+          return photo;
+        }
+        if (!cleaned) {
+          const { location: _removed, ...rest } = photo;
+          return withDerivedLocationSource(rest);
+        }
+        return withDerivedLocationSource({ ...photo, location: cleaned });
+      }),
+    };
+  });
+}
+
+export function clearPhotoManualLocation(
+  albums: AlbumSection[],
+  albumId: string,
+  photoId: string,
+): AlbumSection[] {
+  return setPhotoManualLocation(albums, albumId, photoId, '');
 }
 

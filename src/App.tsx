@@ -15,8 +15,22 @@ import { PinLockScreen } from './components/PinLockScreen';
 import { PrivacyAccessSheet } from './components/PrivacyAccessSheet';
 import { SaveFeedbackToast } from './components/SaveFeedbackToast';
 import { LOCAL_QUOTATIONS } from './data/quotations';
+import { INTRO_PORTRAIT_SRC } from './data/seedAlbums';
 import { useAlbumStore } from './hooks/useAlbumStore';
+import { useAmbientMusic } from './hooks/useAmbientMusic';
 import { usePrivacyLock } from './hooks/usePrivacyLock';
+import {
+  applyAppTheme,
+  loadAppPreferences,
+  saveAppPreferences,
+  type AppPreferences,
+  type AppThemeId,
+} from './utils/userPreferences';
+import {
+  clearCustomWelcomePortrait,
+  loadCustomWelcomePortrait,
+  saveCustomWelcomePortrait,
+} from './utils/welcomePortrait';
 import type {
   CarouselReturnPosition,
   PhotoItem,
@@ -25,25 +39,23 @@ import type {
   ViewerState,
 } from './types/album';
 import {
+  computeScrollLeftToCenterItem,
   extractFavoritePhotos,
   getNextViewerIndex,
   pickUniqueQuotation,
+  resolveLastViewedPhotoIndex,
 } from './utils/albumLogic';
 import { parseAlbumEntryRoute } from './utils/nfcRouting';
 
 const FAVORITES_VIEWER_KEY = '__favorites__';
 
-function shouldSkipIntro(): boolean {
-  if (typeof window === 'undefined') {
-    return false;
-  }
-  return new URLSearchParams(window.location.search).get('autostart') === '1';
-}
-
 const CLOSED_VIEWER: ViewerState = {
   isOpen: false,
   albumId: null,
   photoIndex: 0,
+  lastViewedPhotoId: null,
+  turnDirection: null,
+  turnToken: 0,
   returnPosition: null,
 };
 
@@ -65,17 +77,21 @@ export default function App() {
     );
   }, []);
 
-  const [showIntro, setShowIntro] = useState<boolean>(
-    () => !shouldSkipIntro() && !entryRoute.isDirectAlbumEntry,
-  );
+  // La portada/retrato no se muestra automáticamente al iniciar: se abre solo bajo demanda desde la cabecera.
+  const [introState, setIntroState] = useState<'closed' | 'open' | 'closing'>('closed');
+  const [customWelcomePortraitUrl, setCustomWelcomePortraitUrl] = useState<string | null>(null);
+  const customWelcomePortraitUrlRef = useRef<string | null>(null);
   const [isFavoritesOpen, setIsFavoritesOpen] = useState(false);
   const [privacySheetOpen, setPrivacySheetOpen] = useState(false);
-  const [privacySheetTab, setPrivacySheetTab] = useState<'pin' | 'nfc' | 'backups' | 'privacy'>('pin');
-  const [shareChapterId, setShareChapterId] = useState<string | null>(null);
+  const [privacySheetTab, setPrivacySheetTab] = useState<'pin' | 'settings'>('settings');
+  const [appPreferences, setAppPreferences] = useState<AppPreferences>(() =>
+    loadAppPreferences(),
+  );
   const [localNotice, setLocalNotice] = useState<UploadFeedbackMessage | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
   const privacy = usePrivacyLock();
+  const ambientMusic = useAmbientMusic(appPreferences.music, privacy.isLocked);
   const {
     albums,
     toast,
@@ -83,19 +99,55 @@ export default function App() {
     addPhotosFromFiles,
     replacePhotoFromFile,
     movePhotoToAlbum,
-    renameAlbum,
+    updateAlbumDetails,
+    moveAlbum,
     deletePhoto,
     reorderPhotos,
     toggleFavorite,
-    savePhotoLocation,
     removePhotoLocation,
+    removePhotoExifLocation,
+    savePhotoManualLocation,
+    removePhotoManualLocation,
     exportEncryptedBackup,
     restoreEncryptedBackup,
     resolveOriginalPhotoUrl,
-    resolveOriginalPhotoBlob,
   } = useAlbumStore();
   const [viewer, setViewer] = useState<ViewerState>(CLOSED_VIEWER);
   const [actionTarget, setActionTarget] = useState<ActionTargetState | null>(null);
+
+  // Sincroniza el tema global seleccionado en todo el documento y la barra del navegador.
+  useEffect(() => {
+    applyAppTheme(appPreferences.theme);
+  }, [appPreferences.theme]);
+
+  // Carga el retrato de bienvenida personalizado guardado únicamente en este dispositivo.
+  useEffect(() => {
+    let active = true;
+    loadCustomWelcomePortrait()
+      .then((loaded) => {
+        if (!active) {
+          if (loaded?.url) {
+            URL.revokeObjectURL(loaded.url);
+          }
+          return;
+        }
+        if (loaded?.url) {
+          customWelcomePortraitUrlRef.current = loaded.url;
+          setCustomWelcomePortraitUrl(loaded.url);
+        }
+      })
+      .catch(() => {
+        // Mantiene la imagen original si el almacenamiento local no está disponible.
+      });
+
+    return () => {
+      active = false;
+      if (customWelcomePortraitUrlRef.current) {
+        URL.revokeObjectURL(customWelcomePortraitUrlRef.current);
+        customWelcomePortraitUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const showLocalNotice = useCallback((text: string) => {
     if (noticeTimerRef.current !== null) {
@@ -125,6 +177,7 @@ export default function App() {
   // Cierra el visor y paneles abiertos si el álbum se bloquea por inactividad.
   useEffect(() => {
     if (privacy.isLocked) {
+      setIntroState('closed');
       setViewer(CLOSED_VIEWER);
       setActionTarget(null);
       setPrivacySheetOpen(false);
@@ -164,10 +217,42 @@ export default function App() {
     assignedQuoteIdsRef.current.delete(quoteId);
   }, []);
 
-  const handleReturnToIntro = useCallback(() => {
-    window.scrollTo({ top: 0, behavior: 'instant' });
-    setShowIntro(true);
+  const handleOpenIntroOverlay = useCallback(() => {
+    setIntroState('open');
   }, []);
+
+  const handleRequestCloseIntroOverlay = useCallback(() => {
+    setIntroState((current) => (current === 'open' ? 'closing' : current));
+  }, []);
+
+  const handleIntroCloseComplete = useCallback(() => {
+    setIntroState((current) => (current === 'closing' ? 'closed' : current));
+  }, []);
+
+  const handleSaveWelcomePortrait = useCallback(
+    async (file: File) => {
+      const saved = await saveCustomWelcomePortrait(file);
+      const previous = customWelcomePortraitUrlRef.current;
+      customWelcomePortraitUrlRef.current = saved.url;
+      setCustomWelcomePortraitUrl(saved.url);
+      if (previous && previous !== saved.url) {
+        URL.revokeObjectURL(previous);
+      }
+      showLocalNotice('Imagen de bienvenida actualizada en este dispositivo.');
+    },
+    [showLocalNotice],
+  );
+
+  const handleResetWelcomePortrait = useCallback(async () => {
+    await clearCustomWelcomePortrait();
+    const previous = customWelcomePortraitUrlRef.current;
+    customWelcomePortraitUrlRef.current = null;
+    setCustomWelcomePortraitUrl(null);
+    if (previous) {
+      URL.revokeObjectURL(previous);
+    }
+    showLocalNotice('Imagen de bienvenida original restaurada.');
+  }, [showLocalNotice]);
 
   const registerScroller = useCallback(
     (albumId: string, el: HTMLDivElement | null) => {
@@ -181,8 +266,8 @@ export default function App() {
   );
 
   const registerPhotoButton = useCallback(
-    (albumId: string, photoIndex: number, el: HTMLButtonElement | null) => {
-      const key = `${albumId}:${photoIndex}`;
+    (albumId: string, photoId: string, el: HTMLButtonElement | null) => {
+      const key = `${albumId}:${photoId}`;
       if (el) {
         photoButtonMapRef.current.set(key, el);
       } else {
@@ -197,6 +282,9 @@ export default function App() {
       isOpen: true,
       albumId: position.albumId,
       photoIndex: position.photoIndex,
+      lastViewedPhotoId: position.photoId ?? null,
+      turnDirection: null,
+      turnToken: 0,
       returnPosition: position,
     });
   }, []);
@@ -212,62 +300,41 @@ export default function App() {
     setActionTarget(null);
   }, []);
 
-  const handleClosePrivacySheet = useCallback(() => {
-    setPrivacySheetOpen(false);
-    setShareChapterId(null);
-  }, []);
-
-  const handleOpenPrivacySheet = useCallback(() => {
-    setPrivacySheetTab('pin');
-    setShareChapterId(null);
-    setPrivacySheetOpen(true);
-  }, []);
-
-  const handleShareChapter = useCallback((albumId: string) => {
-    setPrivacySheetTab('backups');
-    setShareChapterId(albumId);
-    setPrivacySheetOpen(true);
-  }, []);
-
-  const handleCloseViewer = useCallback(() => {
-    const restore = viewer.returnPosition;
-    setViewer(CLOSED_VIEWER);
-
-    if (!restore) {
-      return;
-    }
-
-    window.requestAnimationFrame(() => {
-      window.scrollTo({ top: restore.windowScrollY, behavior: 'instant' });
-      const scroller = scrollerMapRef.current.get(restore.albumId);
-      if (scroller) {
-        scroller.scrollTo({ left: restore.scrollLeft, behavior: 'instant' });
-      }
-      const triggerButton = photoButtonMapRef.current.get(
-        `${restore.albumId}:${restore.photoIndex}`,
-      );
-      triggerButton?.focus({ preventScroll: true });
-    });
-  }, [viewer.returnPosition]);
-
-  const favoriteEntries = useMemo(() => extractFavoritePhotos(albums), [albums]);
-
-  const handleOpenFavoritePhoto = useCallback(
-    (index: number, scrollLeft: number, windowScrollY: number) => {
-      setViewer({
-        isOpen: true,
-        albumId: FAVORITES_VIEWER_KEY,
-        photoIndex: index,
-        returnPosition: {
-          albumId: FAVORITES_VIEWER_KEY,
-          scrollLeft,
-          windowScrollY,
-          photoIndex: index,
-        },
+  const handleUpdateAppPreferences = useCallback(
+    (patch: {
+      theme?: AppThemeId;
+      music?: Partial<AppPreferences['music']>;
+    }) => {
+      setAppPreferences((prev) => {
+        const next: AppPreferences = {
+          theme: patch.theme ?? prev.theme,
+          music: {
+            ...prev.music,
+            ...(patch.music ?? {}),
+          },
+        };
+        saveAppPreferences(next);
+        return next;
       });
     },
     [],
   );
+
+  const handleClosePrivacySheet = useCallback(() => {
+    setPrivacySheetOpen(false);
+  }, []);
+
+  const handleOpenSettingsSheet = useCallback(() => {
+    setPrivacySheetTab('settings');
+    setPrivacySheetOpen(true);
+  }, []);
+
+  const handleOpenPrivacySheet = useCallback(() => {
+    setPrivacySheetTab('pin');
+    setPrivacySheetOpen(true);
+  }, []);
+
+  const favoriteEntries = useMemo(() => extractFavoritePhotos(albums), [albums]);
 
   const activeAlbum = useMemo(
     () =>
@@ -283,6 +350,91 @@ export default function App() {
     }
     return activeAlbum?.photos ?? [];
   }, [viewer.albumId, favoriteEntries, activeAlbum]);
+
+  const handleCloseViewer = useCallback(() => {
+    const restore = viewer.returnPosition;
+    const targetAlbumId = viewer.albumId ?? restore?.albumId ?? null;
+    const resolvedIndex = resolveLastViewedPhotoIndex(
+      activeViewerPhotos,
+      viewer.lastViewedPhotoId ?? restore?.photoId,
+      viewer.photoIndex,
+    );
+    const targetPhotoId =
+      activeViewerPhotos[resolvedIndex]?.id ??
+      viewer.lastViewedPhotoId ??
+      restore?.photoId ??
+      null;
+
+    setViewer(CLOSED_VIEWER);
+
+    if (!targetAlbumId) {
+      return;
+    }
+
+    window.requestAnimationFrame(() => {
+      if (restore) {
+        window.scrollTo({ top: restore.windowScrollY, behavior: 'instant' });
+      }
+      const triggerButton = targetPhotoId
+        ? photoButtonMapRef.current.get(`${targetAlbumId}:${targetPhotoId}`)
+        : null;
+      const scroller = scrollerMapRef.current.get(targetAlbumId);
+
+      if (scroller && triggerButton) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const itemRect = triggerButton.getBoundingClientRect();
+        const itemLeftInScroll =
+          itemRect.left - scrollerRect.left + scroller.scrollLeft;
+        const targetScrollLeft = computeScrollLeftToCenterItem(
+          scroller.scrollLeft,
+          scroller.clientWidth,
+          scroller.scrollWidth,
+          itemLeftInScroll,
+          itemRect.width,
+        );
+        if (Math.abs(targetScrollLeft - scroller.scrollLeft) > 2) {
+          const reduced =
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          scroller.scrollTo({
+            left: targetScrollLeft,
+            behavior: reduced ? 'instant' : 'smooth',
+          });
+        }
+      } else if (scroller && restore) {
+        scroller.scrollTo({ left: restore.scrollLeft, behavior: 'instant' });
+      }
+
+      triggerButton?.focus({ preventScroll: true });
+    });
+  }, [
+    viewer.returnPosition,
+    viewer.albumId,
+    viewer.lastViewedPhotoId,
+    viewer.photoIndex,
+    activeViewerPhotos,
+  ]);
+
+  const handleOpenFavoritePhoto = useCallback(
+    (index: number, photoId: string, scrollLeft: number, windowScrollY: number) => {
+      setViewer({
+        isOpen: true,
+        albumId: FAVORITES_VIEWER_KEY,
+        photoIndex: index,
+        lastViewedPhotoId: photoId,
+        turnDirection: null,
+        turnToken: 0,
+        returnPosition: {
+          albumId: FAVORITES_VIEWER_KEY,
+          scrollLeft,
+          windowScrollY,
+          photoIndex: index,
+          photoId,
+        },
+      });
+    },
+    [],
+  );
 
   const actionSourceAlbum = useMemo(
     () =>
@@ -316,25 +468,34 @@ export default function App() {
       if (activeViewerPhotos.length <= 1) {
         return;
       }
-      setViewer((prev) => ({
-        ...prev,
-        photoIndex: getNextViewerIndex(
+      setViewer((prev) => {
+        if (!prev.isOpen) {
+          return prev;
+        }
+        const currentIdx = resolveLastViewedPhotoIndex(
+          activeViewerPhotos,
+          prev.lastViewedPhotoId,
           prev.photoIndex,
+        );
+        const nextIndex = getNextViewerIndex(
+          currentIdx,
           activeViewerPhotos.length,
           direction,
-        ),
-      }));
+        );
+        return {
+          ...prev,
+          photoIndex: nextIndex,
+          lastViewedPhotoId: activeViewerPhotos[nextIndex]?.id ?? prev.lastViewedPhotoId,
+          turnDirection: direction,
+          turnToken: prev.turnToken + 1,
+        };
+      });
     },
-    [activeViewerPhotos.length],
+    [activeViewerPhotos],
   );
 
-  const populatedCount = useMemo(
+  const populatedAlbumCount = useMemo(
     () => albums.filter((album) => album.photos.length > 0).length,
-    [albums],
-  );
-
-  const totalPhotoCount = useMemo(
-    () => albums.reduce((sum, album) => sum + album.photos.length, 0),
     [albums],
   );
 
@@ -350,7 +511,7 @@ export default function App() {
   // Evita destellar el álbum privado antes de leer el estado local del PIN.
   if (!privacy.isLoaded) {
     return (
-      <div className="min-h-svh bg-[#060605]" aria-busy="true" />
+      <div className="min-h-svh bg-canvas" aria-busy="true" />
     );
   }
 
@@ -368,27 +529,30 @@ export default function App() {
     );
   }
 
-  return (
-    <div className="relative min-h-svh bg-[#060605] archival-grain text-[#f2ebdc]">
-      {showIntro && <IntroScreen onComplete={() => setShowIntro(false)} />}
+  const activeWelcomePortraitSrc = customWelcomePortraitUrl ?? INTRO_PORTRAIT_SRC;
+  const isIntroMounted = introState !== 'closed';
+  const isIntroOpen = introState === 'open';
 
-      <main
-        className={`pb-24 transition-opacity duration-500 ${
-          showIntro ? 'opacity-0' : 'opacity-100'
-        }`}
-        aria-hidden={showIntro}
-      >
+  return (
+    <div className="relative min-h-svh bg-canvas archival-grain text-ink">
+      {isIntroMounted && (
+        <IntroScreen
+          portraitSrc={activeWelcomePortraitSrc}
+          isClosing={introState === 'closing'}
+          onRequestClose={handleRequestCloseIntroOverlay}
+          onCloseComplete={handleIntroCloseComplete}
+        />
+      )}
+
+      <main className="pb-24 opacity-100" aria-hidden={isIntroOpen}>
         <EditorialMasthead
-          chapterCount={populatedCount}
-          photoCount={totalPhotoCount}
-          hasPin={privacy.hasPin}
           isFavoritesOpen={isFavoritesOpen}
           onToggleFavorites={() => {
             window.scrollTo({ top: 0, behavior: 'instant' });
             setIsFavoritesOpen((open) => !open);
           }}
-          onReturnToIntro={handleReturnToIntro}
-          onOpenPrivacy={handleOpenPrivacySheet}
+          onReturnToIntro={handleOpenIntroOverlay}
+          onOpenPrivacy={handleOpenSettingsSheet}
         />
 
         {isFavoritesOpen ? (
@@ -402,9 +566,12 @@ export default function App() {
             onOpenPhotoActions={handleOpenPhotoActions}
             onToggleFavorite={toggleFavorite}
             registerScroller={(el) => registerScroller(FAVORITES_VIEWER_KEY, el)}
+            registerPhotoButton={(photoId, el) =>
+              registerPhotoButton(FAVORITES_VIEWER_KEY, photoId, el)
+            }
           />
         ) : (
-          <div className="flex flex-col divide-y divide-[#f2ebdc]/[0.06]">
+          <div className="flex flex-col divide-y divide-ink/[0.08]">
             {albums.map((album, idx) => {
               const isTrailingEmpty =
                 idx === albums.length - 1 && album.photos.length === 0;
@@ -412,23 +579,16 @@ export default function App() {
                 <AlbumCarousel
                   key={album.id}
                   album={album}
-                  chapterIndex={idx}
+                  albumIndex={idx}
+                  populatedAlbumCount={populatedAlbumCount}
                   isTrailingEmpty={isTrailingEmpty}
                   onOpenPhoto={handleOpenPhoto}
                   onOpenPhotoActions={handleOpenPhotoActions}
                   onReorderPhotos={reorderPhotos}
                   onAddPhotoFiles={addPhotosFromFiles}
-                  onRenameAlbum={renameAlbum}
+                  onUpdateAlbum={updateAlbumDetails}
+                  onMoveAlbum={moveAlbum}
                   onToggleFavorite={toggleFavorite}
-                  onShareChapter={handleShareChapter}
-                  isAutoScrollPaused={
-                    showIntro ||
-                    privacy.isLocked ||
-                    viewer.isOpen ||
-                    actionTarget !== null ||
-                    privacySheetOpen ||
-                    isFavoritesOpen
-                  }
                   pickQuotation={pickQuotation}
                   releaseQuotation={releaseQuotation}
                   registerScroller={registerScroller}
@@ -441,19 +601,19 @@ export default function App() {
 
         <footer className="mx-auto mt-10 w-full max-w-[1200px] px-5 pt-10 text-center sm:px-8">
           <span
-            className="mx-auto mb-5 block h-px w-10 bg-[#c2a266]/30"
+            className="mx-auto mb-5 block h-px w-10 bg-accent/30"
             aria-hidden="true"
           />
-          <p className="font-editorial text-[15px] tracking-[0.06em] text-[#d9d0be]">
+          <p className="font-editorial text-[15px] tracking-[0.06em] text-ink-body">
             Rosana Díaz López
           </p>
-          <p className="mt-1.5 font-editorial text-[13.5px] italic text-[#8a806e]">
+          <p className="mt-1.5 font-editorial text-[13.5px] italic text-ink-subtle">
             Colección local privada
           </p>
           <button
             type="button"
             onClick={handleOpenPrivacySheet}
-            className="press-feedback mt-3 min-h-[40px] px-3 font-editorial text-[13.5px] tracking-[0.04em] text-[#a19784] hover:text-[#c2a266] focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-[#c2a266]"
+            className="press-feedback mt-3 min-h-[40px] px-3 font-editorial text-[13.5px] tracking-[0.04em] text-ink-muted hover:text-accent focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             Acceso privado, NFC y copias
           </button>
@@ -466,11 +626,20 @@ export default function App() {
       <PrivacyAccessSheet
         isOpen={privacySheetOpen}
         initialTab={privacySheetTab}
-        initialChapterId={shareChapterId}
         onClose={handleClosePrivacySheet}
         hasPin={privacy.hasPin}
         pinConfig={privacy.pinConfig}
         albums={albums}
+        appPreferences={appPreferences}
+        onUpdateAppPreferences={handleUpdateAppPreferences}
+        isMusicPlaying={ambientMusic.isPlaying}
+        previewingTrackId={ambientMusic.previewingTrackId}
+        onPreviewTrack={ambientMusic.previewTrack}
+        onStopMusicPreview={ambientMusic.stopPreview}
+        welcomePortraitSrc={activeWelcomePortraitSrc}
+        hasCustomWelcomePortrait={customWelcomePortraitUrl !== null}
+        onSaveWelcomePortrait={handleSaveWelcomePortrait}
+        onResetWelcomePortrait={handleResetWelcomePortrait}
         onExportBackup={exportEncryptedBackup}
         onRestoreBackup={restoreEncryptedBackup}
         onSetupPin={privacy.setupPin}
@@ -492,19 +661,22 @@ export default function App() {
         onMoveToAlbum={movePhotoToAlbum}
         onReorder={reorderPhotos}
         onDelete={deletePhoto}
-        onSaveLocation={savePhotoLocation}
         onRemoveLocation={removePhotoLocation}
-        onResolvePhotoBlob={resolveOriginalPhotoBlob}
-        onNotify={showLocalNotice}
+        onRemoveExifLocation={removePhotoExifLocation}
+        onSaveManualLocation={savePhotoManualLocation}
+        onRemoveManualLocation={removePhotoManualLocation}
       />
 
       <PhotoViewer
         isOpen={viewer.isOpen && activeViewerPhotos.length > 0}
         photos={activeViewerPhotos}
-        currentIndex={Math.min(
+        currentIndex={resolveLastViewedPhotoIndex(
+          activeViewerPhotos,
+          viewer.lastViewedPhotoId,
           viewer.photoIndex,
-          Math.max(0, activeViewerPhotos.length - 1),
         )}
+        turnDirection={viewer.turnDirection}
+        turnToken={viewer.turnToken}
         onClose={handleCloseViewer}
         onNavigate={handleNavigateViewer}
         resolveOriginalPhotoUrl={resolveOriginalPhotoUrl}

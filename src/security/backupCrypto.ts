@@ -17,7 +17,7 @@ export const MAX_BACKUP_FILE_BYTES = 250 * 1024 * 1024;
 const MAX_ALLOWED_ITERATIONS = 1_000_000;
 const MIN_ALLOWED_ITERATIONS = 100_000;
 
-export type BackupScope = 'full' | 'chapter' | 'selected';
+export type BackupScope = 'full' | 'selected';
 export type RestoreMode = 'merge' | 'replace';
 
 export interface BackupBlobEntry {
@@ -55,6 +55,7 @@ export interface BackupSummary {
   exportedAt: number;
   chapterCount: number;
   photoCount: number;
+  videoCount: number;
   favoriteCount: number;
   locatedCount: number;
   blobCount: number;
@@ -187,6 +188,7 @@ export function validateBackupPassword(password: string): string | null {
 export function summarizeBackupPayload(payload: BackupInnerPayload): BackupSummary {
   let chapterCount = 0;
   let photoCount = 0;
+  let videoCount = 0;
   let favoriteCount = 0;
   let locatedCount = 0;
 
@@ -196,10 +198,17 @@ export function summarizeBackupPayload(payload: BackupInnerPayload): BackupSumma
     }
     for (const photo of album.photos) {
       photoCount += 1;
+      const mime = (photo.mimeType ?? '').toLowerCase();
+      if (photo.mediaType === 'video' || mime === 'video/mp4' || mime === 'video/quicktime') {
+        videoCount += 1;
+      }
       if (photo.isFavorite) {
         favoriteCount += 1;
       }
-      if (isValidCoordinates(photo.locationCoords)) {
+      if (
+        isValidCoordinates(photo.exifCoords) ||
+        isValidCoordinates(photo.locationCoords)
+      ) {
         locatedCount += 1;
       }
     }
@@ -210,6 +219,7 @@ export function summarizeBackupPayload(payload: BackupInnerPayload): BackupSumma
     exportedAt: payload.exportedAt,
     chapterCount,
     photoCount,
+    videoCount,
     favoriteCount,
     locatedCount,
     blobCount: Object.keys(payload.blobs).length,
@@ -220,11 +230,15 @@ export function stripLocationsFromAlbums(albums: AlbumSection[]): AlbumSection[]
   return albums.map((album) => ({
     ...album,
     photos: album.photos.map((photo) => {
-      if (!photo.locationCoords) {
+      if (!photo.locationCoords && !photo.exifCoords) {
         return photo;
       }
-      const { locationCoords: _omitted, ...rest } = photo;
-      return rest;
+      const { locationCoords: _omittedDevice, exifCoords: _omittedExif, ...rest } = photo;
+      if (rest.location && rest.location.trim().length > 0) {
+        return { ...rest, locationSource: 'manual' as const };
+      }
+      const { locationSource: _omittedSrc, ...clean } = rest;
+      return clean;
     }),
   }));
 }
@@ -233,24 +247,31 @@ export function filterAlbumsForBackupScope(
   albums: AlbumSection[],
   scope: BackupScope,
   selectedPhotoIds?: Set<string>,
-  options?: { chapterId?: string; includeLocations?: boolean },
+  options?: { includeLocations?: boolean; includeVideos?: boolean },
 ): AlbumSection[] {
   const clean = sanitizeAlbumsForStorage(albums);
+  const allowVideos = options?.includeVideos !== false;
+  const isItemVideo = (photo: PhotoItem) => {
+    const mime = (photo.mimeType ?? '').toLowerCase();
+    return photo.mediaType === 'video' || mime === 'video/mp4' || mime === 'video/quicktime';
+  };
+
   let scoped: AlbumSection[];
   if (scope === 'full') {
-    scoped = clean.filter(
-      (album) => album.photos.length > 0 || album.title.trim().length > 0,
-    );
-  } else if (scope === 'chapter') {
-    scoped = clean.filter(
-      (album) => album.id === options?.chapterId && album.photos.length > 0,
-    );
+    scoped = clean
+      .map((album) => ({
+        ...album,
+        photos: allowVideos ? album.photos : album.photos.filter((p) => !isItemVideo(p)),
+      }))
+      .filter((album) => album.photos.length > 0 || album.title.trim().length > 0);
   } else {
     const allow = selectedPhotoIds ?? new Set<string>();
     scoped = clean
       .map((album) => ({
         ...album,
-        photos: album.photos.filter((photo) => allow.has(photo.id)),
+        photos: album.photos.filter(
+          (photo) => allow.has(photo.id) && (allowVideos || !isItemVideo(photo)),
+        ),
       }))
       .filter((album) => album.photos.length > 0);
   }
@@ -377,7 +398,7 @@ function validateDecodedInnerPayload(raw: unknown): BackupInnerPayload {
   if (obj.version !== 1 || !Array.isArray(obj.albums) || !obj.blobs || typeof obj.blobs !== 'object') {
     throw new Error('La estructura interna de la copia está incompleta o dañada.');
   }
-  if (obj.scope !== 'full' && obj.scope !== 'chapter' && obj.scope !== 'selected') {
+  if (obj.scope !== 'full' && obj.scope !== 'selected') {
     throw new Error('El tipo de exportación de la copia no es válido.');
   }
   if (typeof obj.exportedAt !== 'number' || !Number.isFinite(obj.exportedAt)) {
@@ -400,11 +421,14 @@ function validateDecodedInnerPayload(raw: unknown): BackupInnerPayload {
       if (!photo || typeof photo.id !== 'string' || typeof photo.addedAt !== 'number') {
         throw new Error('Una fotografía dentro de la copia tiene metadatos dañados.');
       }
+      if (photo.exifCoords && !isValidCoordinates(photo.exifCoords)) {
+        throw new Error('Una fotografía contiene coordenadas EXIF inválidas.');
+      }
       if (photo.locationCoords && !isValidCoordinates(photo.locationCoords)) {
         throw new Error('Una fotografía contiene coordenadas de ubicación inválidas.');
       }
       if (photo.storageKey && !(photo.storageKey in obj.blobs)) {
-        throw new Error('Faltan datos de imagen para una fotografía de la copia.');
+        throw new Error('Faltan datos multimedia para un elemento de la copia.');
       }
     }
   }
@@ -581,11 +605,6 @@ export function formatBackupFilename(scope: BackupScope, date: Date = new Date()
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, '0');
   const dd = String(date.getDate()).padStart(2, '0');
-  const suffix =
-    scope === 'full'
-      ? 'album-completo'
-      : scope === 'chapter'
-        ? 'capitulo-cifrado'
-        : 'seleccion-fotos';
+  const suffix = scope === 'full' ? 'album-completo' : 'seleccion-fotos';
   return `rosana-diaz-lopez-${suffix}-${yyyy}-${mm}-${dd}${BACKUP_FILE_EXTENSION}`;
 }

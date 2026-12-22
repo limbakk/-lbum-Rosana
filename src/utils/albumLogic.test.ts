@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -8,27 +10,44 @@ import {
   classifyStorageError,
   computeFocalZoomPan,
   computeQuotationSlotCount,
+  computeScrollLeftToRevealItem,
   computeSwipeOutcome,
   computeThumbnailDimensions,
   ensureSingleTrailingEmptyAlbum,
+  formatAlbumPeriodLabel,
   getNextViewerIndex,
   getPhotoAccessibleCaption,
   hashString,
   localizeSeedAlbums,
   movePhotoBetweenAlbums,
+  parseAlbumPeriod,
   pickQuotationForSlot,
   pickUniqueQuotation,
   removePhotoFromAlbum,
+  reorderAlbums,
   reorderPhotosInAlbum,
   replacePhotoInAlbum,
+  resolveLastViewedPhotoIndex,
   sanitizeAlbumsForStorage,
   selectQuotations,
   setPhotoLocationCoords,
   clearPhotoLocationCoords,
+  clearPhotoExifCoords,
+  clearPhotoManualLocation,
+  deriveAlbumPeriodLabel,
+  formatSpanishSeasonYear,
+  getSpanishSeasonFromMonth,
+  parseSpanishDateLabelToTimestamp,
+  resolvePhotoEffectiveTimestamp,
+  resolvePhotoLocationSource,
+  resolvePreferredPhotoCoords,
+  setPhotoExifCoords,
+  setPhotoManualLocation,
   togglePhotoFavorite,
   extractFavoritePhotos,
   shouldAllowCarouselSwipe,
   toRomanNumeral,
+  updateAlbumMetadata,
   updatePhotoInAlbum,
 } from './albumLogic';
 import { LOCAL_QUOTATIONS } from '../data/quotations';
@@ -203,6 +222,8 @@ test('sanitizeAlbumsForStorage, checkStorageHeadroom, classifyStorageError, and 
           thumbnailUrl: 'blob:http://localhost/thumb',
           storageKey: 'key-1',
           caption: '',
+          capturedAt: 1700000000000,
+          location: 'Triana, Sevilla',
         }),
         makePhoto('pending', { src: 'blob:http://localhost/tmp', isSaving: true }),
       ],
@@ -211,6 +232,8 @@ test('sanitizeAlbumsForStorage, checkStorageHeadroom, classifyStorageError, and 
   assert.equal(sanitized[0].photos.length, 1);
   assert.equal(sanitized[0].photos[0].src, '');
   assert.equal(sanitized[0].photos[0].storageKey, 'key-1');
+  assert.equal(sanitized[0].photos[0].capturedAt, 1700000000000);
+  assert.equal(sanitized[0].photos[0].location, 'Triana, Sevilla');
 
   const low = checkStorageHeadroom(
     { supported: true, usageBytes: 900, quotaBytes: 1000, availableBytes: 100, persisted: false },
@@ -303,6 +326,20 @@ test('setPhotoLocationCoords and clearPhotoLocationCoords mutate only the target
   const cleared = clearPhotoLocationCoords(withLoc, 'a1', 'p1');
   assert.equal(cleared[0].photos[0].locationCoords, undefined);
   assert.equal(cleared[0].photos.length, 2);
+
+  // Manual location editing & clearing preserve GPS coordinates and vice versa
+  const withManual = setPhotoManualLocation(withLoc, 'a1', 'p1', '  Triana, Sevilla  ');
+  assert.equal(withManual[0].photos[0].location, 'Triana, Sevilla');
+  assert.deepEqual(withManual[0].photos[0].locationCoords, coords);
+  assert.equal(withManual[0].photos[1].location, undefined);
+
+  const clearedGpsKeepManual = clearPhotoLocationCoords(withManual, 'a1', 'p1');
+  assert.equal(clearedGpsKeepManual[0].photos[0].locationCoords, undefined);
+  assert.equal(clearedGpsKeepManual[0].photos[0].location, 'Triana, Sevilla');
+
+  const clearedManualKeepGps = clearPhotoManualLocation(withManual, 'a1', 'p1');
+  assert.equal(clearedManualKeepGps[0].photos[0].location, undefined);
+  assert.deepEqual(clearedManualKeepGps[0].photos[0].locationCoords, coords);
 });
 
 test('pickUniqueQuotation avoids global and sibling duplicates and falls back cleanly', () => {
@@ -317,4 +354,300 @@ test('pickUniqueQuotation avoids global and sibling duplicates and falls back cl
   const fallback = pickUniqueQuotation(pool, 'seed-2', new Set(['1', '2', '3']), new Set(['1', '2']));
   assert.equal(fallback.id, '3');
 });
+
+test('automatic Spanish seasons use the most recent photo date preferring EXIF capturedAt', () => {
+  assert.equal(getSpanishSeasonFromMonth(0), 'Invierno');
+  assert.equal(getSpanishSeasonFromMonth(3), 'Primavera');
+  assert.equal(getSpanishSeasonFromMonth(6), 'Verano');
+  assert.equal(getSpanishSeasonFromMonth(10), 'Otoño');
+  assert.equal(formatSpanishSeasonYear(new Date(2025, 6, 10).getTime()), 'Verano · 2025');
+
+  const nov2024 = parseSpanishDateLabelToTimestamp('Noviembre de 2024');
+  assert.ok(nov2024 !== null);
+  assert.equal(formatSpanishSeasonYear(nov2024!), 'Otoño · 2024');
+
+  const april2024 = new Date(2024, 3, 12, 12, 0, 0).getTime();
+  const sept2025 = new Date(2025, 8, 22, 12, 0, 0).getTime();
+  const dec2026 = new Date(2026, 11, 2, 12, 0, 0).getTime();
+
+  // capturedAt takes priority over dateLabel and addedAt
+  assert.equal(
+    resolvePhotoEffectiveTimestamp(
+      makePhoto('exif', { capturedAt: april2024, dateLabel: 'Noviembre de 2024', addedAt: dec2026 }),
+    ),
+    april2024,
+  );
+  // Spanish dateLabel takes priority over addedAt when capturedAt is missing
+  assert.equal(
+    resolvePhotoEffectiveTimestamp(
+      makePhoto('label', { dateLabel: 'Noviembre de 2024', addedAt: dec2026 }),
+    ),
+    nov2024,
+  );
+
+  const album: AlbumSection = {
+    id: 'multi-date',
+    title: 'Estaciones',
+    yearLabel: 'Invierno · 2020',
+    createdAt: 1000,
+    photos: [
+      makePhoto('old', { capturedAt: april2024 }),
+      makePhoto('newest', { capturedAt: sept2025, addedAt: april2024 }),
+    ],
+  };
+  assert.equal(deriveAlbumPeriodLabel(album), 'Otoño · 2025');
+
+  const emptyAlbum: AlbumSection = {
+    id: 'empty',
+    title: '',
+    yearLabel: 'Primavera · 2024',
+    createdAt: 1000,
+    photos: [],
+  };
+  assert.equal(deriveAlbumPeriodLabel(emptyAlbum), 'Primavera · 2024');
+});
+
+test('parseAlbumPeriod, formatAlbumPeriodLabel, and updateAlbumMetadata preserve photo metadata and auto dates', () => {
+  assert.deepEqual(parseAlbumPeriod({ yearLabel: 'Primavera · 2024' }), {
+    season: 'Primavera',
+    year: '2024',
+  });
+  assert.deepEqual(parseAlbumPeriod({ yearLabel: '2025' }), {
+    season: '',
+    year: '2025',
+  });
+  assert.equal(formatAlbumPeriodLabel('Otoño', '2026'), 'Otoño · 2026');
+  assert.equal(formatAlbumPeriodLabel('Verano', ''), 'Verano');
+  assert.equal(formatAlbumPeriodLabel('', ''), '');
+
+  const coords = { latitude: 37.3891, longitude: -5.9845, capturedAt: 555 };
+  const initial: AlbumSection[] = [
+    {
+      id: 'a1',
+      title: 'Luz de mañana',
+      subtitle: 'Original',
+      yearLabel: 'Primavera · 2024',
+      season: 'Primavera',
+      year: '2024',
+      createdAt: 1000,
+      photos: [
+        makePhoto('p1', {
+          caption: 'Recuerdo intacto',
+          isFavorite: true,
+          favoritedAt: 888,
+          location: 'Plaza Nueva',
+          locationCoords: coords,
+          storageKey: 'sk-1',
+        }),
+      ],
+    },
+  ];
+
+  const updated = updateAlbumMetadata(initial, 'a1', {
+    title: '  Tardes de Sevilla  ',
+    location: '  Andalucía  ',
+    subtitle: '  Paseos junto al río  ',
+  });
+
+  assert.equal(updated[0].title, 'Tardes de Sevilla');
+  assert.equal(updated[0].location, 'Andalucía');
+  assert.equal(updated[0].subtitle, 'Paseos junto al río');
+  // Editing title/location/subtitle leaves automatic date fields untouched
+  assert.equal(updated[0].season, 'Primavera');
+  assert.equal(updated[0].year, '2024');
+  assert.equal(updated[0].yearLabel, 'Primavera · 2024');
+  // All photos and nested metadata stay intact and unduplicated
+  assert.equal(updated[0].photos.length, 1);
+  assert.equal(updated[0].photos[0].caption, 'Recuerdo intacto');
+  assert.equal(updated[0].photos[0].isFavorite, true);
+  assert.equal(updated[0].photos[0].favoritedAt, 888);
+  assert.equal(updated[0].photos[0].location, 'Plaza Nueva');
+  assert.deepEqual(updated[0].photos[0].locationCoords, coords);
+  assert.equal(updated[0].photos[0].storageKey, 'sk-1');
+});
+
+test('reorderAlbums moves populated albums and keeps trailing empty draft album last', () => {
+  const initial = ensureSingleTrailingEmptyAlbum(
+    [
+      makeAlbum('a1', 'Uno', ['p1']),
+      makeAlbum('a2', 'Dos', ['p2']),
+      makeAlbum('a3', 'Tres', ['p3']),
+    ],
+    1000,
+  );
+  const draftId = initial[3].id;
+
+  const movedDown = reorderAlbums(initial, 0, 2);
+  assert.deepEqual(
+    movedDown.map((a) => a.id),
+    ['a2', 'a3', 'a1', draftId],
+  );
+  assert.deepEqual(
+    movedDown.map((a) => a.order),
+    [0, 1, 2, 3],
+  );
+  assert.equal(movedDown[3].isDraftSlot, true);
+
+  // Refuses to move trailing empty album or out of bounds
+  assert.equal(reorderAlbums(initial, 3, 1), initial);
+  assert.equal(reorderAlbums(initial, 0, 3), initial);
+});
+
+test('resolveLastViewedPhotoIndex and computeScrollLeftToRevealItem restore the last viewed photo accurately', () => {
+  const photos = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id) => ({ id }));
+  // Opened photo 0, navigated to p6 (index 5), resolve restores p6
+  assert.equal(resolveLastViewedPhotoIndex(photos, 'p6', 5), 5);
+  // Even if order shifted, photoId identity wins
+  const shifted = ['p0', ...photos.map((p) => p.id)].map((id) => ({ id }));
+  assert.equal(resolveLastViewedPhotoIndex(shifted, 'p6', 5), 6);
+  // Fallback clamps safely if id missing
+  assert.equal(resolveLastViewedPhotoIndex(photos, 'deleted-id', 99), 5);
+
+  // Already comfortably visible -> unchanged scrollLeft
+  assert.equal(computeScrollLeftToRevealItem(0, 390, 2000, 40, 300, 20), 0);
+  // Photo 6 offscreen right -> scrolls to bring it into view
+  const revealedRight = computeScrollLeftToRevealItem(0, 390, 2400, 1700, 320, 20);
+  assert.equal(revealedRight, 1650);
+  // Offscreen left -> scrolls back to reveal left edge
+  const revealedLeft = computeScrollLeftToRevealItem(1200, 390, 2400, 300, 320, 20);
+  assert.equal(revealedLeft, 280);
+  // Wide landscape photo wider than viewport -> aligns left edge with padding
+  const revealedWide = computeScrollLeftToRevealItem(0, 390, 2400, 800, 1000, 20);
+  assert.equal(revealedWide, 780);
+});
+
+test('viewer uses directional 3D page-turn animations and UI removes chapter headings, Roman numerals, and manual season/year inputs', () => {
+  const viewerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PhotoViewer.tsx'),
+    'utf8',
+  );
+  assert.equal(viewerSrc.includes('animate-viewer-media'), false);
+  assert.match(viewerSrc, /viewer-page-stage/);
+  assert.match(viewerSrc, /animate-viewer-page-out-next/);
+  assert.match(viewerSrc, /animate-viewer-page-in-prev/);
+  assert.match(viewerSrc, /page-turn-next/);
+  assert.match(viewerSrc, /page-turn-prev/);
+
+  const carouselSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AlbumCarousel.tsx'),
+    'utf8',
+  );
+  assert.equal(carouselSrc.includes('toRomanNumeral'), false);
+  assert.equal(carouselSrc.includes('Capítulo {'), false);
+  assert.equal(carouselSrc.includes("'fotografía' : 'fotografías'"), false);
+  assert.equal(carouselSrc.includes('draftSeason'), false);
+  assert.equal(carouselSrc.includes('draftYear'), false);
+  assert.match(carouselSrc, /deriveAlbumPeriodLabel/);
+  assert.match(carouselSrc, /album-auto-date-note/);
+  assert.match(carouselSrc, /album-compact-toggle/);
+  assert.match(carouselSrc, /album-edit-toggle/);
+
+  const sheetSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PhotoActionSheet.tsx'),
+    'utf8',
+  );
+  assert.equal(sheetSrc.includes('toRomanNumeral'), false);
+  assert.equal(sheetSrc.includes('Capítulo'), false);
+  assert.equal(sheetSrc.includes('capítulo'), false);
+  assert.match(sheetSrc, /manual-location-input/);
+  assert.match(sheetSrc, /location-overwrite-confirm/);
+  assert.match(sheetSrc, /alongside-exif/);
+  assert.match(sheetSrc, /replace-manual/);
+  assert.match(sheetSrc, /resolvePhotoMapsUrl/);
+  assert.match(sheetSrc, /saved-exif-location/);
+  assert.equal(sheetSrc.includes('device-gps-disabled-note'), false);
+  assert.equal(sheetSrc.includes('requestCurrentDeviceLocation'), false);
+  assert.equal(sheetSrc.includes('capture-location-btn'), false);
+  assert.equal(sheetSrc.includes('deviceGpsEnabled'), false);
+  assert.equal(sheetSrc.includes('Abrir Ajustes'), false);
+
+  const settingsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PrivacyAccessSheet.tsx'),
+    'utf8',
+  );
+  assert.equal(settingsSrc.includes('global-gps-toggle'), false);
+  assert.equal(settingsSrc.includes('GPS del dispositivo'), false);
+  assert.equal(settingsSrc.includes('deviceGpsEnabled'), false);
+  assert.equal(settingsSrc.includes('La ubicación GPS solo se consulta'), false);
+
+  const storeSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/hooks/useAlbumStore.ts'),
+    'utf8',
+  );
+  assert.equal(storeSrc.includes('savePhotoLocation'), false);
+  assert.match(storeSrc, /existingPhoto\.location\s*\?\s*\{\s*location:\s*existingPhoto\.location\s*\}/);
+  assert.match(storeSrc, /existingPhoto\.exifCoords\s*\?\s*\{\s*exifCoords:\s*existingPhoto\.exifCoords/);
+
+  const locSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/utils/locationHelpers.ts'),
+    'utf8',
+  );
+  assert.equal(locSrc.includes('navigator.geolocation'), false);
+  assert.equal(locSrc.includes('getCurrentPosition'), false);
+  assert.equal(locSrc.includes('watchPosition'), false);
+  assert.equal(locSrc.includes('requestCurrentDeviceLocation'), false);
+  assert.equal(locSrc.includes('mapGeolocationErrorToSpanish'), false);
+
+  // No ornamental golden frame anywhere; viewer stays strictly fixed and full-area
+  assert.equal(viewerSrc.includes('ViewerGoldenFrame'), false);
+  assert.equal(fs.existsSync(path.resolve(process.cwd(), 'src/components/ViewerGoldenFrame.tsx')), false);
+  assert.match(viewerSrc, /data-fixed-viewer="true"/);
+  assert.equal(viewerSrc.includes('clampZoomScale'), false);
+  assert.equal(viewerSrc.includes('computeFocalZoomPan'), false);
+  assert.equal(viewerSrc.includes('clampPanOffset'), false);
+  assert.equal(viewerSrc.includes('dragOffset'), false);
+  assert.match(viewerSrc, /onAnimationEnd/);
+  assert.match(viewerSrc, /visibilitychange/);
+  assert.match(viewerSrc, /window\.addEventListener\('blur'/);
+
+  const frameSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PhotoFrame.tsx'),
+    'utf8',
+  );
+  assert.equal(frameSrc.includes('ViewerGoldenFrame'), false);
+  assert.equal(carouselSrc.includes('ViewerGoldenFrame'), false);
+});
+
+test('three-source location helpers prioritize EXIF > device GPS > manual and clear independently', () => {
+  const exif = { latitude: 37.3891, longitude: -5.9845, capturedAt: 100 };
+  const device = { latitude: 40.4168, longitude: -3.7038, accuracy: 20, capturedAt: 200 };
+  const initial = ensureSingleTrailingEmptyAlbum([makeAlbum('a1', 'Viaje', ['p1'])]);
+
+  const withExif = setPhotoExifCoords(initial, 'a1', 'p1', exif);
+  assert.equal(withExif[0].photos[0].locationSource, 'exif');
+  assert.deepEqual(resolvePreferredPhotoCoords(withExif[0].photos[0]), exif);
+
+  const withBoth = setPhotoLocationCoords(withExif, 'a1', 'p1', device);
+  assert.equal(resolvePhotoLocationSource(withBoth[0].photos[0]), 'exif');
+  assert.deepEqual(resolvePreferredPhotoCoords(withBoth[0].photos[0]), exif);
+
+  const withAll = setPhotoManualLocation(withBoth, 'a1', 'p1', 'Sevilla');
+  assert.equal(resolvePhotoLocationSource(withAll[0].photos[0]), 'exif');
+
+  const withoutExif = clearPhotoExifCoords(withAll, 'a1', 'p1');
+  assert.equal(withoutExif[0].photos[0].locationSource, 'device');
+  assert.deepEqual(resolvePreferredPhotoCoords(withoutExif[0].photos[0]), device);
+
+  const manualOnly = clearPhotoLocationCoords(withoutExif, 'a1', 'p1');
+  assert.equal(manualOnly[0].photos[0].locationSource, 'manual');
+  assert.equal(resolvePreferredPhotoCoords(manualOnly[0].photos[0]), undefined);
+  assert.equal(manualOnly[0].photos[0].location, 'Sevilla');
+
+  const sanitized = sanitizeAlbumsForStorage([
+    {
+      ...withAll[0],
+      photos: [
+        {
+          ...withAll[0].photos[0],
+          mediaType: 'video',
+          durationSeconds: 12.5,
+        },
+      ],
+    },
+  ]);
+  assert.deepEqual(sanitized[0].photos[0].exifCoords, exif);
+  assert.equal(sanitized[0].photos[0].mediaType, 'video');
+  assert.equal(sanitized[0].photos[0].durationSeconds, 12.5);
+});
+
 

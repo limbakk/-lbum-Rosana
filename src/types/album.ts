@@ -42,22 +42,32 @@ export interface PhotoItem {
   caption: string;
   dateLabel?: string;
   location?: string;
-  /** Coordenadas GPS opcionales guardadas únicamente bajo acción explícita */
+  /** Coordenadas GPS originales incrustadas en metadatos EXIF de la fotografía */
+  exifCoords?: PhotoCoordinates;
+  /** Coordenadas guardadas previamente (solo compatibilidad con registros y copias anteriores) */
   locationCoords?: PhotoCoordinates;
+  /** Origen principal registrado de la ubicación para distinguir EXIF, dispositivo y manual */
+  locationSource?: 'exif' | 'device' | 'manual';
   /** Estado de favorito persistido localmente en IndexedDB */
   isFavorite?: boolean;
   favoritedAt?: number;
-  /** Stable key linking this photo reference to `photo_blobs` & `photo_thumbnails` */
+  /** Stable key linking this media reference to `photo_blobs` & `photo_thumbnails` */
   storageKey?: string;
+  /** Tipo de archivo multimedia (por defecto 'image' para registros existentes) */
+  mediaType?: 'image' | 'video';
+  /** Duración en segundos para vídeos locales */
+  durationSeconds?: number;
   mimeType?: string;
   originalName?: string;
   byteSize?: number;
   width?: number;
   height?: number;
+  /** Fecha original de captura (EXIF DateTimeOriginal) en milisegundos si está disponible */
+  capturedAt?: number;
   addedAt: number;
   /** Runtime-only flag while an optimistic upload is committing to IndexedDB */
   isSaving?: boolean;
-  /** Runtime-only flag if stored local image bytes could not be read */
+  /** Runtime-only flag if stored local image/video bytes could not be read */
   loadError?: boolean;
 }
 
@@ -65,6 +75,9 @@ export interface AlbumSection {
   id: string;
   title: string;
   subtitle?: string;
+  location?: string;
+  season?: string;
+  year?: string;
   yearLabel?: string;
   photos: PhotoItem[];
   /** Persistent ordering index inside IndexedDB `albums` store */
@@ -81,13 +94,17 @@ export interface CarouselReturnPosition {
   scrollLeft: number;
   windowScrollY: number;
   photoIndex: number;
+  photoId?: string;
 }
 
 export interface ViewerState {
   isOpen: boolean;
   albumId: string | null;
   photoIndex: number;
+  lastViewedPhotoId: string | null;
   returnPosition: CarouselReturnPosition | null;
+  turnDirection: 'next' | 'prev' | null;
+  turnToken: number;
 }
 
 export interface StorageEstimateInfo {

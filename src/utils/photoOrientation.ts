@@ -1,9 +1,16 @@
 export type PhotoOrientation = 'portrait' | 'landscape' | 'square';
 
-export const MANUAL_CAROUSELS_STORAGE_KEY = 'rdl_manual_carousels_v1';
+/**
+ * Constantes compartidas de altura de marco (`--card-frame-h` en index.css)
+ * para tarjetas verticales ligeramente más grandes (3:4), cuadradas (1:1)
+ * y horizontales sin límite de ancho arbitrario.
+ */
+export const PORTRAIT_CARD_CLASSES =
+  'w-[82vw] max-w-[328px] sm:w-[328px] sm:max-w-none lg:w-[348px]';
 
-const LANDSCAPE_RATIO_MIN = 1.06;
-const LANDSCAPE_RATIO_MAX = 2.2;
+const LANDSCAPE_MIN_RATIO = 1.06;
+const PORTRAIT_MAX_RATIO = 0.94;
+const LANDSCAPE_SAFETY_MAX_RATIO = 4.0;
 
 export function detectPhotoOrientation(
   width?: number,
@@ -20,13 +27,31 @@ export function detectPhotoOrientation(
     return 'portrait';
   }
   const ratio = width / height;
-  if (ratio > LANDSCAPE_RATIO_MIN) {
+  if (ratio > LANDSCAPE_MIN_RATIO) {
     return 'landscape';
   }
-  if (ratio < 0.94) {
+  if (ratio < PORTRAIT_MAX_RATIO) {
     return 'portrait';
   }
   return 'square';
+}
+
+export function computeAspectRatio(
+  width?: number,
+  height?: number,
+): number | null {
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const raw = width / height;
+  return Number(Math.min(LANDSCAPE_SAFETY_MAX_RATIO, Math.max(0.25, raw)).toFixed(4));
 }
 
 export function computeLandscapeAspectRatio(
@@ -37,64 +62,40 @@ export function computeLandscapeAspectRatio(
     return null;
   }
   const raw = (width as number) / (height as number);
-  return Math.min(LANDSCAPE_RATIO_MAX, Math.max(LANDSCAPE_RATIO_MIN, Number(raw.toFixed(4))));
+  return Number(Math.min(LANDSCAPE_SAFETY_MAX_RATIO, Math.max(LANDSCAPE_MIN_RATIO, raw)).toFixed(4));
 }
 
 /**
- * Calcula un ancho CSS proporcional a la altura de marco compartida (`--card-frame-h`)
- * para que las fotografías horizontales igualen el alto de las verticales y respiren
- * notablemente más anchas dentro del mismo carrusel sin desbordar pantallas móviles.
+ * Calcula un ancho CSS estrictamente proporcional al área interior de `--card-frame-h`
+ * (restando los 18px de borde + paspartú `p-2` del marco) sin recortar ni imponer
+ * topes de viewport (`86vw` / `660px`), permitiendo que las fotografías horizontales
+ * ocupen todo el espacio horizontal que pide su proporción natural.
  */
 export function getLandscapeCardWidthExpression(ratio: number): string {
-  const safeRatio = Math.min(LANDSCAPE_RATIO_MAX, Math.max(LANDSCAPE_RATIO_MIN, ratio));
-  return `min(calc(var(--card-frame-h) * ${safeRatio.toFixed(4)}), 86vw, 660px)`;
+  const safeRatio = Math.min(
+    LANDSCAPE_SAFETY_MAX_RATIO,
+    Math.max(LANDSCAPE_MIN_RATIO, ratio),
+  );
+  return `calc((var(--card-frame-h) - 18px) * ${safeRatio.toFixed(4)} + 18px)`;
 }
 
-export function parseManualCarouselIds(raw: string | null): Set<string> {
-  if (!raw) {
-    return new Set();
+/**
+ * Devuelve el ancho CSS para cualquier orientación conservando proporciones reales:
+ * - Horizontal: ancho completo según su relación de aspecto natural.
+ * - Cuadrada: `var(--card-frame-h)` (1:1 exacto).
+ * - Vertical: `null` (usa `PORTRAIT_CARD_CLASSES`).
+ */
+export function getPhotoCardWidthExpression(
+  width?: number,
+  height?: number,
+): string | null {
+  const orientation = detectPhotoOrientation(width, height);
+  if (orientation === 'landscape') {
+    const ratio = computeLandscapeAspectRatio(width, height);
+    return ratio ? getLandscapeCardWidthExpression(ratio) : null;
   }
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return new Set();
-    }
-    return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
-  } catch {
-    return new Set();
+  if (orientation === 'square') {
+    return 'var(--card-frame-h)';
   }
-}
-
-export function readManualCarouselIds(): Set<string> {
-  if (typeof window === 'undefined') {
-    return new Set();
-  }
-  try {
-    return parseManualCarouselIds(window.localStorage.getItem(MANUAL_CAROUSELS_STORAGE_KEY));
-  } catch {
-    return new Set();
-  }
-}
-
-export function persistManualCarouselId(carouselId: string): void {
-  if (typeof window === 'undefined' || !carouselId) {
-    return;
-  }
-  try {
-    const current = readManualCarouselIds();
-    if (current.has(carouselId)) {
-      return;
-    }
-    current.add(carouselId);
-    window.localStorage.setItem(
-      MANUAL_CAROUSELS_STORAGE_KEY,
-      JSON.stringify(Array.from(current)),
-    );
-  } catch {
-    // Preferencia no crítica: si localStorage está restringido, se mantiene solo en sesión.
-  }
-}
-
-export function isCarouselManual(carouselId: string): boolean {
-  return readManualCarouselIds().has(carouselId);
+  return null;
 }

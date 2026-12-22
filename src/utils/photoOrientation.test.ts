@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  PORTRAIT_CARD_CLASSES,
+  computeAspectRatio,
   computeLandscapeAspectRatio,
   detectPhotoOrientation,
   getLandscapeCardWidthExpression,
-  parseManualCarouselIds,
+  getPhotoCardWidthExpression,
 } from './photoOrientation';
-import {
-  buildLocationShareText,
-  formatByteSizeSpanish,
-  sanitizeShareFilename,
-} from './shareHelpers';
 
 describe('photoOrientation', () => {
   it('classifies portrait, square, landscape, and missing dimensions accurately', () => {
@@ -22,45 +21,105 @@ describe('photoOrientation', () => {
     assert.equal(detectPhotoOrientation(4000, 3000), 'landscape');
   });
 
-  it('clamps landscape aspect ratios and produces matched-height width expressions', () => {
-    assert.equal(computeLandscapeAspectRatio(800, 1200), null);
-    assert.equal(computeLandscapeAspectRatio(1600, 1200), 1.3333);
-    assert.equal(computeLandscapeAspectRatio(6000, 1000), 2.2);
+  it('computes safe natural aspect ratios without aggressive landscape clamping', () => {
+    assert.equal(computeAspectRatio(0, 1000), null);
+    assert.equal(computeAspectRatio(1000, 1000), 1);
+    assert.equal(computeAspectRatio(1600, 900), 1.7778);
+    assert.equal(computeAspectRatio(6000, 1000), 4);
 
-    const expr = getLandscapeCardWidthExpression(1.5);
-    assert.match(expr, /var\(--card-frame-h\) \* 1\.5000/);
-    assert.match(expr, /86vw/);
+    assert.equal(computeLandscapeAspectRatio(800, 1200), null);
+    assert.equal(computeLandscapeAspectRatio(1000, 1000), null);
+    assert.equal(computeLandscapeAspectRatio(1600, 1200), 1.3333);
+    assert.equal(computeLandscapeAspectRatio(2100, 900), 2.3333);
+    assert.equal(computeLandscapeAspectRatio(6000, 1000), 4);
   });
 
-  it('parses persisted manual carousel IDs safely without throwing on bad data', () => {
-    assert.equal(parseManualCarouselIds(null).size, 0);
-    assert.equal(parseManualCarouselIds('not-json').size, 0);
-    assert.equal(parseManualCarouselIds('{}').size, 0);
+  it('returns uncapped landscape width expressions, exact square width, and portrait class sizing', () => {
+    const landscapeExpr = getLandscapeCardWidthExpression(2.3333);
+    assert.equal(landscapeExpr, 'calc((var(--card-frame-h) - 18px) * 2.3333 + 18px)');
+    assert.equal(landscapeExpr.includes('86vw'), false);
+    assert.equal(landscapeExpr.includes('660px'), false);
 
-    const ids = parseManualCarouselIds('["album-1","album-2",42,""]');
-    assert.deepEqual(Array.from(ids), ['album-1', 'album-2']);
+    assert.equal(getPhotoCardWidthExpression(800, 1200), null);
+    assert.equal(getPhotoCardWidthExpression(1000, 1000), 'var(--card-frame-h)');
+    assert.equal(
+      getPhotoCardWidthExpression(1600, 900),
+      'calc((var(--card-frame-h) - 18px) * 1.7778 + 18px)',
+    );
+    assert.match(PORTRAIT_CARD_CLASSES, /w-\[82vw\]/);
+    assert.match(PORTRAIT_CARD_CLASSES, /max-w-\[328px\]/);
   });
 });
 
-describe('shareHelpers', () => {
-  it('formats sizes in natural Spanish and sanitizes filenames safely', () => {
-    assert.equal(formatByteSizeSpanish(0), '0 KB');
-    assert.equal(formatByteSizeSpanish(2048), '2 KB');
-    assert.equal(formatByteSizeSpanish(2.5 * 1024 * 1024), '2,5 MB');
+describe('onDemandIntroOverlay', () => {
+  it('opens directly to the main page, fades out only on user action, uses gear icon, and swaps to EB Garamond Italic', async () => {
+    const introPath = path.resolve(process.cwd(), 'src/components/IntroScreen.tsx');
+    const appPath = path.resolve(process.cwd(), 'src/App.tsx');
+    const mastheadPath = path.resolve(process.cwd(), 'src/components/EditorialMasthead.tsx');
+    const indexHtmlPath = path.resolve(process.cwd(), 'index.html');
+    const cssPath = path.resolve(process.cwd(), 'src/index.css');
+    const backupPath = path.resolve(process.cwd(), 'src/security/backupCrypto.ts');
+
+    const introSource = fs.readFileSync(introPath, 'utf8');
+    const appSource = fs.readFileSync(appPath, 'utf8');
+    const mastheadSource = fs.readFileSync(mastheadPath, 'utf8');
+    const indexHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+    const cssSource = fs.readFileSync(cssPath, 'utf8');
+    const backupSource = fs.readFileSync(backupPath, 'utf8');
+
+    // App starts with overlay closed and uses three-state fade lifecycle
+    assert.match(appSource, /useState<'closed' \| 'open' \| 'closing'>\('closed'\)/);
+    assert.equal(appSource.includes('shouldSkipIntro'), false);
+    assert.match(appSource, /INTRO_PORTRAIT_SRC/);
+    assert.match(appSource, /setPrivacySheetTab\('settings'\)/);
+
+    // Header block triggers the overlay and right icon is a Settings gear (no Lock icon)
+    assert.match(mastheadSource, /data-testid="masthead-intro-trigger"/);
+    assert.match(mastheadSource, /onClick=\{onReturnToIntro\}/);
+    assert.match(mastheadSource, /<Settings\b/);
+    assert.equal(mastheadSource.includes('<Lock'), false);
+
+    // Overlay fades out smoothly on tap/Escape with zero auto-close timers or progress bar
+    assert.match(introSource, /role="dialog"/);
+    assert.match(introSource, /aria-modal="true"/);
+    assert.match(introSource, /animate-intro-exit/);
+    assert.match(introSource, /pointer-events-none/);
+    assert.match(introSource, /if \(!isClosing\) \{\s*return;\s*\}/);
+    assert.equal(introSource.includes('setInterval'), false);
+    assert.equal(introSource.includes('progressbar'), false);
+    assert.equal(introSource.includes('INTRO_HOLD_MS'), false);
+    assert.equal(introSource.includes('Entrar al álbum'), false);
+
+    // EB Garamond Medium Italic (weight 500) replaces La Belle Aurore globally with +7% presence
+    assert.match(indexHtml, /EB\+Garamond/);
+    assert.equal(indexHtml.includes('La+Belle+Aurore'), false);
+    assert.match(cssSource, /--font-hand:\s*"EB Garamond"/);
+    assert.match(cssSource, /\.font-handwritten\s*\{[\s\S]*font-style:\s*italic;[\s\S]*font-weight:\s*500;/);
+    assert.equal(cssSource.includes('La Belle Aurore'), false);
+
+    const quoteSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/QuotationSlot.tsx'),
+      'utf8',
+    );
+    const favSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/FavoritesView.tsx'),
+      'utf8',
+    );
+    assert.match(quoteSource, /text-\[23\.5px\] sm:text-\[25\.5px\]/);
+    assert.match(mastheadSource, /text-\[21\.5px\] sm:text-\[23\.5px\]/);
+    assert.match(introSource, /clamp\(1\.23rem,4\.3vw,1\.48rem\)/);
+    assert.match(favSource, /text-\[22px\] sm:text-\[23\.5px\]/);
+
+    // Custom welcome portrait is strictly local (excluded from encrypted backups)
+    const { WELCOME_PORTRAIT_PREF_KEY, validateWelcomeImageFile } = await import('./welcomePortrait');
+    assert.equal(backupSource.includes(WELCOME_PORTRAIT_PREF_KEY), false);
+    assert.equal(validateWelcomeImageFile({ type: 'image/jpeg', name: 'r.jpg', size: 1024 }).ok, true);
+    assert.equal(validateWelcomeImageFile({ type: 'application/pdf', name: 'doc.pdf', size: 1024 }).ok, false);
+    assert.equal(validateWelcomeImageFile({ type: 'image/png', name: 'empty.png', size: 0 }).ok, false);
     assert.equal(
-      sanitizeShareFilename('Foto Mañana (Sevilla).PNG', 'recuerdo', 'jpg'),
-      'foto-manana-sevilla.jpg',
+      validateWelcomeImageFile({ type: 'image/jpeg', name: 'huge.jpg', size: 20 * 1024 * 1024 }).ok,
+      false,
     );
   });
-
-  it('builds Google Maps location text only for valid coordinates', () => {
-    assert.equal(buildLocationShareText(undefined), '');
-    const text = buildLocationShareText({
-      latitude: 37.3891,
-      longitude: -5.9845,
-      capturedAt: 1000,
-    });
-    assert.match(text, /Ubicación:/);
-    assert.match(text, /https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=37\.3891%2C-5\.9845/);
-  });
 });
+

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Heart, ImageIcon, MapPin, MoreHorizontal } from 'lucide-react';
+import { Heart, ImageIcon, MapPin, MoreHorizontal, Play } from 'lucide-react';
 import type { PhotoItem } from '../types/album';
 import { getPhotoAccessibleCaption } from '../utils/albumLogic';
-import { buildGoogleMapsUrl } from '../utils/locationHelpers';
+import { resolvePhotoMapsUrl } from '../utils/locationHelpers';
+import { formatVideoDuration, isVideoItem } from '../utils/mediaHelpers';
 import {
-  computeLandscapeAspectRatio,
+  PORTRAIT_CARD_CLASSES,
   detectPhotoOrientation,
-  getLandscapeCardWidthExpression,
+  getPhotoCardWidthExpression,
 } from '../utils/photoOrientation';
 
 interface PhotoFrameProps {
@@ -49,9 +50,21 @@ export function PhotoFrame({
   onDrop,
   onDragEnd,
 }: PhotoFrameProps) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const [detectedDims, setDetectedDims] = useState<{ w: number; h: number } | null>(() =>
-    photo.width && photo.height ? { w: photo.width, h: photo.height } : null,
+  const assetKey = photo.storageKey ? `${photo.id}:${photo.storageKey}` : photo.id;
+  const isVideo = isVideoItem(photo);
+  const videoDurationLabel = isVideo ? formatVideoDuration(photo.durationSeconds) : '';
+  const displaySrc = photo.thumbnailUrl || (isVideo ? '' : photo.src);
+  const failureSignature = `${assetKey}|${displaySrc}`;
+
+  const [failedKey, setFailedKey] = useState<string | null>(null);
+  const [detectedDims, setDetectedDims] = useState<{
+    assetKey: string;
+    w: number;
+    h: number;
+  } | null>(() =>
+    photo.width && photo.height
+      ? { assetKey, w: photo.width, h: photo.height }
+      : null,
   );
   const longPressTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -59,21 +72,34 @@ export function PhotoFrame({
 
   useEffect(() => {
     if (photo.width && photo.height) {
-      setDetectedDims({ w: photo.width, h: photo.height });
+      setDetectedDims({ assetKey, w: photo.width, h: photo.height });
+    } else {
+      setDetectedDims((current) => (current?.assetKey === assetKey ? current : null));
     }
-  }, [photo.id, photo.width, photo.height]);
+  }, [assetKey, photo.width, photo.height]);
 
-  const effectiveWidth = photo.width && photo.height ? photo.width : detectedDims?.w;
-  const effectiveHeight = photo.width && photo.height ? photo.height : detectedDims?.h;
+  const effectiveWidth =
+    photo.width && photo.height
+      ? photo.width
+      : detectedDims?.assetKey === assetKey
+        ? detectedDims.w
+        : undefined;
+  const effectiveHeight =
+    photo.width && photo.height
+      ? photo.height
+      : detectedDims?.assetKey === assetKey
+        ? detectedDims.h
+        : undefined;
   const orientation = detectPhotoOrientation(effectiveWidth, effectiveHeight);
-  const landscapeRatio = computeLandscapeAspectRatio(effectiveWidth, effectiveHeight);
-  const isLandscape = orientation === 'landscape' && landscapeRatio !== null;
+  const proportionalWidthExpr = getPhotoCardWidthExpression(effectiveWidth, effectiveHeight);
+  const usesSharedFrameHeight = proportionalWidthExpr !== null;
 
-  const displaySrc = photo.thumbnailUrl || photo.src;
-  const showFallback = imgFailed || Boolean(photo.loadError) || !displaySrc;
+  const showFallback = failedKey === failureSignature || Boolean(photo.loadError) || !displaySrc;
   const hasCaption = photo.caption.trim().length > 0;
-  const accessibleLabel = getPhotoAccessibleCaption(photo, albumTitle, indexLabel);
-  const mapsUrl = buildGoogleMapsUrl(photo.locationCoords);
+  const accessibleLabel = isVideo
+    ? `Reproducir vídeo${hasCaption ? `: ${photo.caption}` : ` ${indexLabel} de ${albumTitle}`}`
+    : getPhotoAccessibleCaption(photo, albumTitle, indexLabel);
+  const mapsUrl = resolvePhotoMapsUrl(photo.locationCoords, photo.location, photo.exifCoords);
 
   const clearLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -127,8 +153,13 @@ export function PhotoFrame({
     const nw = img.naturalWidth;
     const nh = img.naturalHeight;
     if (nw > 0 && nh > 0) {
-      if (!detectedDims || detectedDims.w !== nw || detectedDims.h !== nh) {
-        setDetectedDims({ w: nw, h: nh });
+      if (
+        !detectedDims ||
+        detectedDims.assetKey !== assetKey ||
+        detectedDims.w !== nw ||
+        detectedDims.h !== nh
+      ) {
+        setDetectedDims({ assetKey, w: nw, h: nh });
         onDimensionsDetected?.(nw, nh);
       }
     }
@@ -137,19 +168,16 @@ export function PhotoFrame({
   return (
     <article
       className={`relative shrink-0 transition-all duration-200 ${
-        isLandscape
-          ? ''
-          : 'w-[74vw] max-w-[292px] sm:w-[292px] sm:max-w-none lg:w-[308px]'
+        usesSharedFrameHeight ? '' : PORTRAIT_CARD_CLASSES
       } ${isDragging ? 'scale-[0.97] opacity-45' : 'opacity-100'}`}
       style={
-        isLandscape && landscapeRatio
-          ? { width: getLandscapeCardWidthExpression(landscapeRatio) }
-          : undefined
+        proportionalWidthExpr ? { width: proportionalWidthExpr } : undefined
       }
       data-testid="photo-frame"
       data-orientation={orientation}
       data-photo-id={photo.id}
       data-storage-key={photo.storageKey ?? ''}
+      data-asset-key={assetKey}
       draggable={draggable}
       onDragStart={onDragStart}
       onDragOver={onDragOver}
@@ -157,17 +185,17 @@ export function PhotoFrame({
       onDrop={onDrop}
       onDragEnd={onDragEnd}
     >
-      {/* Indicador editorial dorado de inserción al arrastrar */}
+      {/* Indicador editorial de inserción al arrastrar */}
       {dropIndicator === 'before' && (
         <span
-          className="pointer-events-none absolute top-0 -left-2.5 z-20 w-[2px] bg-[#c2a266] shadow-[0_0_10px_rgba(194,162,102,0.65)] sm:-left-3"
+          className="pointer-events-none absolute top-0 -left-2.5 z-20 w-[2px] bg-accent shadow-[0_0_10px_rgba(var(--theme-accent-rgb),0.65)] sm:-left-3"
           style={{ height: 'var(--card-frame-h)' }}
           aria-hidden="true"
         />
       )}
       {dropIndicator === 'after' && (
         <span
-          className="pointer-events-none absolute top-0 -right-2.5 z-20 w-[2px] bg-[#c2a266] shadow-[0_0_10px_rgba(194,162,102,0.65)] sm:-right-3"
+          className="pointer-events-none absolute top-0 -right-2.5 z-20 w-[2px] bg-accent shadow-[0_0_10px_rgba(var(--theme-accent-rgb),0.65)] sm:-right-3"
           style={{ height: 'var(--card-frame-h)' }}
           aria-hidden="true"
         />
@@ -188,17 +216,18 @@ export function PhotoFrame({
             }
           }}
           aria-label={accessibleLabel}
-          className="group press-feedback block w-full text-left focus-visible:outline-1 focus-visible:outline-offset-4 focus-visible:outline-[#c2a266]"
+          className="group press-feedback block w-full text-left focus-visible:outline-1 focus-visible:outline-offset-4 focus-visible:outline-accent"
         >
           <div
-            className={`relative w-full overflow-hidden border border-[#f2ebdc]/10 bg-[#0f0e0c] p-2 transition-colors duration-200 group-hover:border-[#c2a266]/38 ${
-              isLandscape ? '' : 'aspect-[3/4]'
+            className={`relative w-full overflow-hidden border border-ink/12 bg-surface-card p-2 transition-colors duration-200 group-hover:border-accent/42 ${
+              usesSharedFrameHeight ? '' : 'aspect-[3/4]'
             }`}
-            style={isLandscape ? { height: 'var(--card-frame-h)' } : undefined}
+            style={usesSharedFrameHeight ? { height: 'var(--card-frame-h)' } : undefined}
           >
-            <div className="relative h-full w-full overflow-hidden bg-[#151310]">
+            <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-surface-well">
               {!showFallback ? (
                 <img
+                  key={assetKey}
                   src={displaySrc}
                   alt={photo.alt}
                   loading="lazy"
@@ -206,34 +235,61 @@ export function PhotoFrame({
                   draggable={false}
                   referrerPolicy="no-referrer"
                   onLoad={handleImageLoad}
-                  onError={() => setImgFailed(true)}
-                  className={`h-full w-full object-cover object-center transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.022] ${
+                  onError={() => setFailedKey(failureSignature)}
+                  className={`h-full w-full object-contain object-center transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.018] ${
                     photo.isSaving ? 'opacity-80' : 'opacity-100'
                   }`}
                 />
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center text-[#a19784]">
+                <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center text-ink-muted">
                   <ImageIcon
-                    className="h-6 w-6 stroke-[1.25] text-[#c2a266]/65"
+                    className="h-6 w-6 stroke-[1.25] text-accent/65"
                     aria-hidden="true"
                   />
-                  <p className="font-editorial text-[15px] italic leading-relaxed text-[#d9d0be]">
+                  <p className="font-editorial text-[15px] italic leading-relaxed text-ink-body">
                     {photo.loadError
-                      ? 'Imagen local no disponible'
-                      : hasCaption
-                        ? photo.caption
-                        : 'Fotografía no disponible'}
+                      ? isVideo
+                        ? 'Vídeo local no disponible'
+                        : 'Imagen local no disponible'
+                      : isVideo
+                        ? hasCaption
+                          ? photo.caption
+                          : 'Vídeo guardado localmente'
+                        : hasCaption
+                          ? photo.caption
+                          : 'Fotografía no disponible'}
                   </p>
                 </div>
               )}
+              {isVideo && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    data-testid="video-play-emblem"
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                  >
+                    <span className="media-badge inline-flex h-12 w-12 items-center justify-center rounded-full border border-accent/70 backdrop-blur-[2px] transition-transform duration-200 group-hover:scale-105">
+                      <Play className="h-5 w-5 translate-x-[1px] stroke-[1.6]" aria-hidden="true" />
+                    </span>
+                  </span>
+                  {videoDurationLabel && (
+                    <span
+                      data-testid="video-duration-badge"
+                      className="media-badge pointer-events-none absolute right-2 bottom-2 px-1.5 py-0.5 font-editorial text-[12px] tracking-[0.04em] tabular-lining"
+                    >
+                      {videoDurationLabel}
+                    </span>
+                  )}
+                </>
+              )}
               <div
-                className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#060605]/32 via-transparent to-transparent opacity-80 transition-opacity duration-300 group-hover:opacity-45"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-t from-canvas/25 via-transparent to-transparent opacity-70 transition-opacity duration-300 group-hover:opacity-35"
                 aria-hidden="true"
               />
 
               {photo.isSaving && (
                 <div
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-[#c2a266]/85 animate-pulse"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-accent/85 animate-pulse"
                   aria-label="Guardando fotografía localmente"
                 />
               )}
@@ -245,7 +301,7 @@ export function PhotoFrame({
         <div className="mt-1.5 flex items-start justify-between gap-2 px-0.5">
           <div className="min-w-0 flex-1 pt-2">
             {showChapterLabel && (
-              <p className="font-editorial text-[12.5px] tracking-[0.08em] text-[#c2a266]/85">
+              <p className="font-editorial text-[12.5px] tracking-[0.08em] text-accent/85">
                 {albumTitle}
               </p>
             )}
@@ -253,7 +309,7 @@ export function PhotoFrame({
               <p
                 className={`${
                   showChapterLabel ? 'mt-0.5' : ''
-                } font-editorial line-clamp-2 text-[17px] leading-[1.35] tracking-[0.01em] text-[#ece4d4]`}
+                } font-editorial line-clamp-2 text-[17px] leading-[1.35] tracking-[0.01em] text-ink-soft`}
               >
                 {photo.caption}
               </p>
@@ -262,11 +318,11 @@ export function PhotoFrame({
               <p
                 className={`${
                   hasCaption || showChapterLabel ? 'mt-1' : ''
-                } font-editorial text-[13.5px] tracking-[0.03em] text-[#a19784] tabular-lining`}
+                } font-editorial text-[13.5px] tracking-[0.03em] text-ink-muted tabular-lining`}
               >
                 {photo.dateLabel}
                 {photo.dateLabel && photo.location && (
-                  <span className="mx-2 text-[#c2a266]/55" aria-hidden="true">
+                  <span className="mx-2 text-accent/55" aria-hidden="true">
                     ·
                   </span>
                 )}
@@ -274,11 +330,11 @@ export function PhotoFrame({
                 {photo.isSaving && (
                   <>
                     {(photo.dateLabel || photo.location) && (
-                      <span className="mx-2 text-[#c2a266]/55" aria-hidden="true">
+                      <span className="mx-2 text-accent/55" aria-hidden="true">
                         ·
                       </span>
                     )}
-                    <span className="italic text-[#c2a266]">Guardando…</span>
+                    <span className="italic text-accent">Guardando…</span>
                   </>
                 )}
               </p>
@@ -296,7 +352,7 @@ export function PhotoFrame({
                   title="Ver ubicación en Google Maps"
                   data-testid="photo-map-link"
                   onClick={(e) => e.stopPropagation()}
-                  className="press-feedback inline-flex min-h-[44px] min-w-[40px] items-center justify-center text-[#c2a266]/88 transition-transform duration-150 hover:scale-105 hover:text-[#e5d2ab] focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-[#c2a266]"
+                  className="press-feedback inline-flex min-h-[44px] min-w-[40px] items-center justify-center text-accent/88 transition-transform duration-150 hover:scale-105 hover:text-accent-bright focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
                 >
                   <MapPin className="h-[15px] w-[15px] stroke-[1.6]" aria-hidden="true" />
                 </a>
@@ -314,13 +370,13 @@ export function PhotoFrame({
                   aria-pressed={Boolean(photo.isFavorite)}
                   title={photo.isFavorite ? 'Quitar de favoritos' : 'Añadir a favoritos'}
                   data-testid="favorite-toggle-btn"
-                  className="press-feedback inline-flex min-h-[44px] min-w-[44px] items-center justify-center transition-transform duration-150 active:scale-90 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-[#c2a266]"
+                  className="press-feedback inline-flex min-h-[44px] min-w-[44px] items-center justify-center transition-transform duration-150 active:scale-90 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
                 >
                   <Heart
                     className={`h-[16px] w-[16px] stroke-[1.6] transition-colors duration-200 ${
                       photo.isFavorite
-                        ? 'fill-[#c2a266] text-[#c2a266]'
-                        : 'text-[#8a806e] hover:text-[#c2a266]'
+                        ? 'fill-accent text-accent'
+                        : 'text-ink-subtle hover:text-accent'
                     }`}
                     aria-hidden="true"
                   />
@@ -339,9 +395,9 @@ export function PhotoFrame({
           }}
           aria-label="Opciones de la fotografía"
           data-testid="photo-options-trigger"
-          className="press-feedback group/opt absolute top-2 right-2 z-10 inline-flex min-h-[44px] min-w-[44px] items-center justify-center opacity-90 transition-opacity duration-200 focus-visible:opacity-100 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-[#c2a266] sm:opacity-55 sm:group-hover/frame:opacity-100"
+          className="press-feedback group/opt absolute top-2 right-2 z-10 inline-flex min-h-[44px] min-w-[44px] items-center justify-center opacity-90 transition-opacity duration-200 focus-visible:opacity-100 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent sm:opacity-55 sm:group-hover/frame:opacity-100"
         >
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-[#060605]/52 text-[#f2ebdc]/92 backdrop-blur-[2px] transition-colors duration-200 group-hover/opt:bg-[#060605]/82 group-hover/opt:text-[#c2a266]">
+          <span className="media-pill-btn inline-flex h-7 w-7 items-center justify-center rounded-full backdrop-blur-[2px] transition-colors duration-200">
             <MoreHorizontal className="h-4 w-4 stroke-[1.7]" aria-hidden="true" />
           </span>
         </button>

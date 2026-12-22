@@ -1,137 +1,307 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import type { PhotoItem } from '../types/album';
+import { formatVideoDuration, isVideoItem } from '../utils/mediaHelpers';
 import {
-  clampPanOffset,
-  clampZoomScale,
-  computeFocalZoomPan,
-  computeSwipeOutcome,
-  shouldAllowCarouselSwipe,
-} from '../utils/albumLogic';
+  getViewerAssetKey,
+  resolveNextPointerStart,
+  resolveViewerDisplaySrc,
+  resolveViewerPointerAction,
+  shouldAllowViewerClickClose,
+  shouldRenderTurningPage,
+  suppressFollowingGhostClick,
+  type ViewerPointerStart,
+} from '../utils/viewerGestures';
 
 interface PhotoViewerProps {
   isOpen: boolean;
   photos: PhotoItem[];
   currentIndex: number;
+  turnDirection?: 'next' | 'prev' | null;
+  turnToken?: number;
   onClose: () => void;
   onNavigate: (direction: 'prev' | 'next') => void;
   resolveOriginalPhotoUrl: (photo: PhotoItem) => Promise<string>;
 }
 
-interface Point {
-  x: number;
-  y: number;
+interface TurningPageState {
+  photoId: string;
+  assetKey: string;
+  src: string;
+  direction: 'next' | 'prev';
+  token: number;
 }
 
-interface GestureState {
-  mode: 'idle' | 'swipe' | 'pan' | 'pinch';
-  startX: number;
-  startY: number;
-  startTime: number;
-  startPanX: number;
-  startPanY: number;
-  startScale: number;
-  startDist: number;
-  startMidX: number;
-  startMidY: number;
-  hadMultiTouch: boolean;
+interface DisplayedSnapshot {
+  photoId: string;
+  assetKey: string;
+  isVideo: boolean;
+  src: string;
 }
 
-const DOUBLE_TAP_WINDOW_MS = 280;
-const SINGLE_TAP_CLOSE_DELAY_MS = 260;
-const TAP_SLOP_PX = 10;
-const DOUBLE_TAP_ZOOM = 2.5;
+const PAGE_TURN_SAFETY_MS = 380;
 
-function distanceBetween(a: Point, b: Point): number {
-  return Math.hypot(b.x - a.x, b.y - a.y);
-}
-
-function midpointBetween(a: Point, b: Point): Point {
-  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 export function PhotoViewer({
   isOpen,
   photos,
   currentIndex,
+  turnDirection = null,
+  turnToken = 0,
   onClose,
   onNavigate,
   resolveOriginalPhotoUrl,
 }: PhotoViewerProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const pointersRef = useRef<Map<number, Point>>(new Map());
-  const gestureRef = useRef<GestureState>({
-    mode: 'idle',
-    startX: 0,
-    startY: 0,
-    startTime: 0,
-    startPanX: 0,
-    startPanY: 0,
-    startScale: 1,
-    startDist: 0,
-    startMidX: 0,
-    startMidY: 0,
-    hadMultiTouch: false,
-  });
-  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
-  const singleTapTimerRef = useRef<number | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const swipeStartRef = useRef<ViewerPointerStart | null>(null);
+  const cleanupGestureListenersRef = useRef<(() => void) | null>(null);
 
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
-  const [dragOffset, setDragOffset] = useState<Point>({ x: 0, y: 0 });
-  const [isInteracting, setIsInteracting] = useState(false);
-  const [failedId, setFailedId] = useState<string | null>(null);
+  // Guardamos fallos y URLs resueltas por clave estable de recurso (`id:storageKey`)
+  // para evitar arrastrar errores o URLs revocadas tras reemplazar una fotografía.
+  const [failedSignature, setFailedSignature] = useState<string | null>(null);
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
+  const [turningPage, setTurningPage] = useState<TurningPageState | null>(null);
 
-  const scaleRef = useRef(1);
-  const panRef = useRef<Point>({ x: 0, y: 0 });
+  // Estado del reproductor editorial de vídeo integrado.
+  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
+  const [videoTime, setVideoTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [videoVolume, setVideoVolume] = useState(0.85);
+  const [isVideoMuted, setIsVideoMuted] = useState(false);
+  const [videoErrorSignature, setVideoErrorSignature] = useState<string | null>(null);
+
+  const prevDisplayedRef = useRef<DisplayedSnapshot | null>(null);
+  const fadeTimerRef = useRef<number | null>(null);
+  const localTurnTokenRef = useRef(0);
+  const activeTurnTokenRef = useRef<number | null>(null);
+  const openedAtRef = useRef<number>(0);
+  const lastSwipeHandledAtRef = useRef<number>(0);
 
   const photo = photos[currentIndex];
+  const photoAssetKey = photo ? getViewerAssetKey(photo) : '';
+  const isCurrentVideo = Boolean(photo && isVideoItem(photo));
   const hasMultiple = photos.length > 1;
 
-  const setZoomTransform = useCallback((nextScale: number, nextPan: Point) => {
-    scaleRef.current = nextScale;
-    panRef.current = nextPan;
-    setScale(nextScale);
-    setPan(nextPan);
-  }, []);
-
-  const clearPendingSingleTap = useCallback(() => {
-    if (singleTapTimerRef.current !== null) {
-      window.clearTimeout(singleTapTimerRef.current);
-      singleTapTimerRef.current = null;
+  const cancelTurnTransition = useCallback((targetToken?: number) => {
+    if (targetToken !== undefined && activeTurnTokenRef.current !== targetToken) {
+      return;
     }
+    if (fadeTimerRef.current !== null) {
+      window.clearTimeout(fadeTimerRef.current);
+      fadeTimerRef.current = null;
+    }
+    activeTurnTokenRef.current = null;
+    setTurningPage(null);
   }, []);
 
-  // Restablece el zoom y desplazamiento al cambiar de fotografía o cerrar.
-  useEffect(() => {
-    clearPendingSingleTap();
-    setZoomTransform(1, { x: 0, y: 0 });
-    setDragOffset({ x: 0, y: 0 });
-    setIsInteracting(false);
-    pointersRef.current.clear();
-    gestureRef.current.mode = 'idle';
-    gestureRef.current.hadMultiTouch = false;
-  }, [photo?.id, isOpen, clearPendingSingleTap, setZoomTransform]);
+  const pauseAndResetVideo = useCallback(() => {
+    const el = videoRef.current;
+    if (el) {
+      try {
+        el.pause();
+      } catch {
+        // Ignorar si el navegador bloqueó la operación durante el desmontaje.
+      }
+    }
+    setIsVideoPlaying(false);
+  }, []);
 
-  // Hidratación diferida del archivo original de alta resolución desde IndexedDB.
+  const clearActiveGesture = useCallback(() => {
+    if (cleanupGestureListenersRef.current) {
+      cleanupGestureListenersRef.current();
+      cleanupGestureListenersRef.current = null;
+    }
+    swipeStartRef.current = null;
+  }, []);
+
+  // Restablece el estado al cambiar de fotografía y ejecuta la vuelta de hoja en capas aisladas.
   useEffect(() => {
-    if (!isOpen || !photo?.storageKey) {
+    clearActiveGesture();
+    setVideoTime(0);
+    setVideoDuration(photo?.durationSeconds ?? 0);
+    setIsVideoPlaying(false);
+
+    if (!isOpen || !photo) {
+      pauseAndResetVideo();
+      cancelTurnTransition();
+      prevDisplayedRef.current = null;
+      return;
+    }
+
+    const prev = prevDisplayedRef.current;
+    const currentIsVideo = isVideoItem(photo);
+    const currentSrc = resolveViewerDisplaySrc(photo, resolvedUrls);
+    const currentAssetKey = getViewerAssetKey(photo);
+
+    const shouldAnimateTurn =
+      Boolean(prev) &&
+      prev!.photoId !== photo.id &&
+      prev!.assetKey !== currentAssetKey &&
+      !prev!.isVideo &&
+      !currentIsVideo &&
+      Boolean(prev!.src) &&
+      !prefersReducedMotion();
+
+    if (shouldAnimateTurn && prev) {
+      const nextToken =
+        turnToken > 0
+          ? Math.max(turnToken, localTurnTokenRef.current + 1)
+          : localTurnTokenRef.current + 1;
+      localTurnTokenRef.current = nextToken;
+
+      const direction: 'next' | 'prev' = turnDirection === 'prev' ? 'prev' : 'next';
+      if (fadeTimerRef.current !== null) {
+        window.clearTimeout(fadeTimerRef.current);
+      }
+      activeTurnTokenRef.current = nextToken;
+      setTurningPage({
+        photoId: prev.photoId,
+        assetKey: prev.assetKey,
+        src: prev.src,
+        direction,
+        token: nextToken,
+      });
+      // Temporizador de seguridad: garantiza que ninguna hoja quede bloqueada ni superpuesta.
+      fadeTimerRef.current = window.setTimeout(() => {
+        cancelTurnTransition(nextToken);
+      }, PAGE_TURN_SAFETY_MS);
+    } else {
+      cancelTurnTransition();
+    }
+
+    if (currentSrc) {
+      prevDisplayedRef.current = {
+        photoId: photo.id,
+        assetKey: currentAssetKey,
+        isVideo: currentIsVideo,
+        src: currentSrc,
+      };
+    } else {
+      prevDisplayedRef.current = null;
+    }
+  }, [
+    photo?.id,
+    photoAssetKey,
+    isOpen,
+    turnDirection,
+    turnToken,
+    pauseAndResetVideo,
+    cancelTurnTransition,
+    clearActiveGesture,
+  ]);
+
+  // Mantiene sincronizada la última URL resuelta del elemento actual para el giro de página.
+  useEffect(() => {
+    if (!isOpen || !photo) {
+      return;
+    }
+    const currentSrc = resolveViewerDisplaySrc(photo, resolvedUrls);
+    if (currentSrc) {
+      prevDisplayedRef.current = {
+        photoId: photo.id,
+        assetKey: getViewerAssetKey(photo),
+        isVideo: isVideoItem(photo),
+        src: currentSrc,
+      };
+    }
+  }, [isOpen, photo, resolvedUrls]);
+
+  // Recuperación garantizada ante pérdida de foco, cambio de pestaña o desmontaje.
+  useEffect(() => {
+    if (!isOpen) {
+      openedAtRef.current = 0;
+      lastSwipeHandledAtRef.current = 0;
+      return;
+    }
+    openedAtRef.current = performance.now();
+    lastSwipeHandledAtRef.current = 0;
+
+    const handleRecover = () => {
+      clearActiveGesture();
+      cancelTurnTransition();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        pauseAndResetVideo();
+        handleRecover();
+      }
+    };
+
+    window.addEventListener('blur', handleRecover);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener('blur', handleRecover);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      handleRecover();
+      pauseAndResetVideo();
+    };
+  }, [isOpen, cancelTurnTransition, clearActiveGesture, pauseAndResetVideo]);
+
+  // Sincroniza volumen y silencio con el elemento <video>.
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) {
+      return;
+    }
+    el.volume = videoVolume;
+    el.muted = isVideoMuted;
+  }, [videoVolume, isVideoMuted, photoAssetKey, isOpen]);
+
+  // Hidratación diferida del original y precarga silenciosa de las fotos vecinas por `assetKey`.
+  useEffect(() => {
+    if (!isOpen || photos.length === 0) {
       return;
     }
     let active = true;
-    resolveOriginalPhotoUrl(photo).then((url) => {
-      if (active && url) {
-        setResolvedUrls((prev) =>
-          prev[photo.id] === url ? prev : { ...prev, [photo.id]: url },
-        );
+    const candidateIndices = [currentIndex];
+    if (photos.length > 1) {
+      candidateIndices.push((currentIndex + 1) % photos.length);
+      candidateIndices.push((currentIndex - 1 + photos.length) % photos.length);
+    }
+
+    for (const idx of new Set(candidateIndices)) {
+      const candidate = photos[idx];
+      if (!candidate?.storageKey) {
+        continue;
       }
-    });
+      const key = getViewerAssetKey(candidate);
+      resolveOriginalPhotoUrl(candidate).then((url) => {
+        if (active && url) {
+          setResolvedUrls((prev) =>
+            prev[key] === url ? prev : { ...prev, [key]: url },
+          );
+        }
+      });
+    }
+
     return () => {
       active = false;
     };
-  }, [isOpen, photo, resolveOriginalPhotoUrl]);
+  }, [isOpen, currentIndex, photos, resolveOriginalPhotoUrl]);
 
-  // Bloqueo del scroll del documento y atajos de teclado (Escape, flechas).
+  const handleCloseViewerSafe = useCallback(
+    (ghostClickOrigin?: { clientX: number; clientY: number }) => {
+      clearActiveGesture();
+      cancelTurnTransition();
+      pauseAndResetVideo();
+      if (ghostClickOrigin) {
+        suppressFollowingGhostClick(ghostClickOrigin.clientX, ghostClickOrigin.clientY);
+      }
+      onClose();
+    },
+    [cancelTurnTransition, clearActiveGesture, pauseAndResetVideo, onClose],
+  );
+
+  // Bloqueo del scroll del documento y atajos de teclado (Escape, flechas, espacio en vídeo).
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -142,16 +312,25 @@ export function PhotoViewer({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        clearPendingSingleTap();
-        onClose();
+        handleCloseViewerSafe();
       } else if (event.key === 'ArrowRight' && hasMultiple) {
         event.preventDefault();
-        clearPendingSingleTap();
+        cancelTurnTransition();
+        pauseAndResetVideo();
         onNavigate('next');
       } else if (event.key === 'ArrowLeft' && hasMultiple) {
         event.preventDefault();
-        clearPendingSingleTap();
+        cancelTurnTransition();
+        pauseAndResetVideo();
         onNavigate('prev');
+      } else if (event.key === ' ' && isCurrentVideo && videoRef.current) {
+        event.preventDefault();
+        const el = videoRef.current;
+        if (el.paused) {
+          void el.play().catch(() => {});
+        } else {
+          el.pause();
+        }
       }
     };
 
@@ -161,272 +340,172 @@ export function PhotoViewer({
     return () => {
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
-      clearPendingSingleTap();
     };
-  }, [isOpen, hasMultiple, onClose, onNavigate, clearPendingSingleTap]);
+  }, [
+    isOpen,
+    hasMultiple,
+    isCurrentVideo,
+    handleCloseViewerSafe,
+    onNavigate,
+    cancelTurnTransition,
+    pauseAndResetVideo,
+  ]);
 
-  const getStageMetrics = () => {
-    const rect = stageRef.current?.getBoundingClientRect();
-    const width = rect?.width || window.innerWidth;
-    const height = rect?.height || window.innerHeight;
-    const centerX = (rect?.left ?? 0) + width / 2;
-    const centerY = (rect?.top ?? 0) + height / 2;
-    return { width, height, centerX, centerY };
-  };
-
-  const handlePointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.pointerType === 'mouse' && event.button !== 0) {
+  const finishPointerGesture = useCallback(
+    (event: PointerEvent) => {
+      const start = swipeStartRef.current;
+      const { action, matched } = resolveViewerPointerAction(
+        start,
+        {
+          pointerId: event.pointerId,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          now: performance.now(),
+        },
+        {
+          isVideo: isCurrentVideo,
+          hasMultiple,
+        },
+      );
+      if (!matched) {
         return;
       }
+      clearActiveGesture();
 
-      const point: Point = { x: event.clientX, y: event.clientY };
-      pointersRef.current.set(event.pointerId, point);
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-
-      const activePointers = Array.from(pointersRef.current.values());
-
-      if (activePointers.length >= 2) {
-        clearPendingSingleTap();
-        const [a, b] = activePointers;
-        const mid = midpointBetween(a, b);
-        gestureRef.current = {
-          mode: 'pinch',
-          startX: mid.x,
-          startY: mid.y,
-          startTime: performance.now(),
-          startPanX: panRef.current.x,
-          startPanY: panRef.current.y,
-          startScale: scaleRef.current,
-          startDist: Math.max(1, distanceBetween(a, b)),
-          startMidX: mid.x,
-          startMidY: mid.y,
-          hadMultiTouch: true,
-        };
-        setDragOffset({ x: 0, y: 0 });
-        setIsInteracting(true);
-        return;
-      }
-
-      const currentScale = scaleRef.current;
-      gestureRef.current = {
-        mode: currentScale > 1.01 ? 'pan' : 'swipe',
-        startX: point.x,
-        startY: point.y,
-        startTime: performance.now(),
-        startPanX: panRef.current.x,
-        startPanY: panRef.current.y,
-        startScale: currentScale,
-        startDist: 0,
-        startMidX: point.x,
-        startMidY: point.y,
-        hadMultiTouch: false,
-      };
-      setIsInteracting(true);
-    },
-    [clearPendingSingleTap],
-  );
-
-  const handlePointerMove = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!pointersRef.current.has(event.pointerId)) {
-        return;
-      }
-      pointersRef.current.set(event.pointerId, {
-        x: event.clientX,
-        y: event.clientY,
-      });
-
-      const gesture = gestureRef.current;
-      const activePointers = Array.from(pointersRef.current.values());
-      const { width, height, centerX, centerY } = getStageMetrics();
-
-      if (gesture.mode === 'pinch' && activePointers.length >= 2) {
-        const [a, b] = activePointers;
-        const dist = Math.max(1, distanceBetween(a, b));
-        const mid = midpointBetween(a, b);
-        const nextScale = clampZoomScale(
-          gesture.startScale * (dist / gesture.startDist),
-          1,
-          4,
-        );
-        const anchoredPan = computeFocalZoomPan(
-          gesture.startScale,
-          nextScale,
-          gesture.startPanX,
-          gesture.startPanY,
-          gesture.startMidX,
-          gesture.startMidY,
-          centerX,
-          centerY,
-          width,
-          height,
-        );
-        const shiftedPan = clampPanOffset(
-          anchoredPan.x + (mid.x - gesture.startMidX),
-          anchoredPan.y + (mid.y - gesture.startMidY),
-          nextScale,
-          width,
-          height,
-        );
-        setZoomTransform(nextScale, shiftedPan);
-        return;
-      }
-
-      if (activePointers.length === 1) {
-        const dx = event.clientX - gesture.startX;
-        const dy = event.clientY - gesture.startY;
-
-        if (gesture.mode === 'pan') {
-          const nextPan = clampPanOffset(
-            gesture.startPanX + dx,
-            gesture.startPanY + dy,
-            scaleRef.current,
-            width,
-            height,
-          );
-          setZoomTransform(scaleRef.current, nextPan);
-        } else if (gesture.mode === 'swipe' && !gesture.hadMultiTouch) {
-          setDragOffset({ x: dx, y: Math.max(0, dy) });
-        }
-      }
-    },
-    [setZoomTransform],
-  );
-
-  const handlePointerEnd = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!pointersRef.current.has(event.pointerId)) {
-        return;
-      }
-      pointersRef.current.delete(event.pointerId);
-
-      const remaining = Array.from(pointersRef.current.values());
-      const gesture = gestureRef.current;
-
-      // Si se levanta un dedo después de pellizcar, continuar desplazando suavemente.
-      if (remaining.length === 1) {
-        const [p] = remaining;
-        gestureRef.current = {
-          ...gesture,
-          mode: scaleRef.current > 1.01 ? 'pan' : 'idle',
-          startX: p.x,
-          startY: p.y,
-          startPanX: panRef.current.x,
-          startPanY: panRef.current.y,
-          hadMultiTouch: true,
-        };
-        return;
-      }
-
-      if (remaining.length > 0) {
-        return;
-      }
-
-      setIsInteracting(false);
-      const dx = event.clientX - gesture.startX;
-      const dy = event.clientY - gesture.startY;
-      const elapsed = performance.now() - gesture.startTime;
-
-      if (gesture.hadMultiTouch) {
-        setDragOffset({ x: 0, y: 0 });
-        if (scaleRef.current < 1.06) {
-          setZoomTransform(1, { x: 0, y: 0 });
-        }
-        gestureRef.current.mode = 'idle';
-        return;
-      }
-
-      const isTap = Math.hypot(dx, dy) < TAP_SLOP_PX && elapsed < 320;
-      if (isTap) {
-        setDragOffset({ x: 0, y: 0 });
-        const now = performance.now();
-        const prevTap = lastTapRef.current;
-        const isDoubleTap =
-          prevTap !== null &&
-          now - prevTap.time < DOUBLE_TAP_WINDOW_MS &&
-          Math.hypot(event.clientX - prevTap.x, event.clientY - prevTap.y) < 36;
-
-        if (isDoubleTap) {
-          clearPendingSingleTap();
-          lastTapRef.current = null;
-          const { width, height, centerX, centerY } = getStageMetrics();
-          if (scaleRef.current > 1.05) {
-            setZoomTransform(1, { x: 0, y: 0 });
+      if (action === 'toggle-video') {
+        const el = videoRef.current;
+        if (el) {
+          if (el.paused) {
+            void el.play().catch(() => {});
           } else {
-            const nextPan = computeFocalZoomPan(
-              scaleRef.current,
-              DOUBLE_TAP_ZOOM,
-              panRef.current.x,
-              panRef.current.y,
-              event.clientX,
-              event.clientY,
-              centerX,
-              centerY,
-              width,
-              height,
-            );
-            setZoomTransform(DOUBLE_TAP_ZOOM, nextPan);
-          }
-        } else {
-          lastTapRef.current = {
-            time: now,
-            x: event.clientX,
-            y: event.clientY,
-          };
-          if (shouldAllowCarouselSwipe(scaleRef.current)) {
-            clearPendingSingleTap();
-            singleTapTimerRef.current = window.setTimeout(() => {
-              singleTapTimerRef.current = null;
-              onClose();
-            }, SINGLE_TAP_CLOSE_DELAY_MS);
+            el.pause();
           }
         }
-        gestureRef.current.mode = 'idle';
-        return;
-      }
-
-      // Al desplazarse o hacer zoom, nunca cambiar de foto ni cerrar accidentalmente.
-      if (gesture.mode === 'pan' || !shouldAllowCarouselSwipe(scaleRef.current)) {
-        setDragOffset({ x: 0, y: 0 });
-        gestureRef.current.mode = 'idle';
-        return;
-      }
-
-      const outcome = computeSwipeOutcome(dx, dy, elapsed, scaleRef.current);
-      setDragOffset({ x: 0, y: 0 });
-      gestureRef.current.mode = 'idle';
-
-      if (outcome === 'close') {
-        clearPendingSingleTap();
-        onClose();
-      } else if (outcome === 'next' && hasMultiple) {
-        clearPendingSingleTap();
+      } else if (action === 'close') {
+        handleCloseViewerSafe({
+          clientX: event.clientX,
+          clientY: event.clientY,
+        });
+      } else if (action === 'next' && hasMultiple) {
+        lastSwipeHandledAtRef.current = performance.now();
+        cancelTurnTransition();
+        pauseAndResetVideo();
         onNavigate('next');
-      } else if (outcome === 'prev' && hasMultiple) {
-        clearPendingSingleTap();
+      } else if (action === 'prev' && hasMultiple) {
+        lastSwipeHandledAtRef.current = performance.now();
+        cancelTurnTransition();
+        pauseAndResetVideo();
         onNavigate('prev');
       }
     },
-    [clearPendingSingleTap, hasMultiple, onClose, onNavigate, setZoomTransform],
+    [
+      cancelTurnTransition,
+      clearActiveGesture,
+      handleCloseViewerSafe,
+      hasMultiple,
+      isCurrentVideo,
+      onNavigate,
+      pauseAndResetVideo,
+    ],
+  );
+
+  const cancelPointerGesture = useCallback(
+    (event: PointerEvent) => {
+      if (swipeStartRef.current?.pointerId === event.pointerId) {
+        clearActiveGesture();
+      }
+      cancelTurnTransition();
+    },
+    [cancelTurnTransition, clearActiveGesture],
+  );
+
+  // Gestos sin desplazamiento ni zoom mediante listeners en fase de captura en window.
+  const handlePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest('[data-testid="viewer-video-controls"]') ||
+        target?.closest('[data-testid="viewer-video-topbar"]')
+      ) {
+        return;
+      }
+      const next = resolveNextPointerStart(swipeStartRef.current, {
+        pointerId: event.pointerId,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        isPrimary: event.isPrimary,
+        pointerType: event.pointerType,
+        button: event.button,
+        now: performance.now(),
+      });
+      if (!next || next === swipeStartRef.current) {
+        return;
+      }
+      clearActiveGesture();
+      swipeStartRef.current = next;
+
+      const onWindowPointerUp = (ev: PointerEvent) => finishPointerGesture(ev);
+      const onWindowPointerCancel = (ev: PointerEvent) => cancelPointerGesture(ev);
+      window.addEventListener('pointerup', onWindowPointerUp, true);
+      window.addEventListener('pointercancel', onWindowPointerCancel, true);
+      cleanupGestureListenersRef.current = () => {
+        window.removeEventListener('pointerup', onWindowPointerUp, true);
+        window.removeEventListener('pointercancel', onWindowPointerCancel, true);
+      };
+    },
+    [cancelPointerGesture, clearActiveGesture, finishPointerGesture],
+  );
+
+  // Respaldo para toques estacionarios si Android Chrome cancela el puntero antes de `pointerup`.
+  const handleStageClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      const canClose = shouldAllowViewerClickClose({
+        isVideo: isCurrentVideo,
+        isVideoControlsTarget: Boolean(
+          target?.closest('[data-testid="viewer-video-controls"]') ||
+            target?.closest('[data-testid="viewer-video-topbar"]'),
+        ),
+        openedAt: openedAtRef.current,
+        lastSwipeHandledAt: lastSwipeHandledAtRef.current,
+        now: performance.now(),
+      });
+      if (!canClose) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      handleCloseViewerSafe({
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+    },
+    [handleCloseViewerSafe, isCurrentVideo],
   );
 
   if (!isOpen || !photo) {
     return null;
   }
 
-  const isSwipingAtBase = isInteracting && shouldAllowCarouselSwipe(scale);
-  const backdropOpacity = isSwipingAtBase
-    ? Math.max(0.55, 1 - Math.abs(dragOffset.y) / 360)
-    : 1;
-  const displaySrc =
-    resolvedUrls[photo.id] || photo.src || photo.thumbnailUrl || '';
-  const mediaFailed = failedId === photo.id || Boolean(photo.loadError) || !displaySrc;
+  const displaySrc = resolveViewerDisplaySrc(photo, resolvedUrls);
+  const currentFailureSignature = `${photoAssetKey}|${displaySrc}`;
+  const mediaFailed = isCurrentVideo
+    ? videoErrorSignature === currentFailureSignature || Boolean(photo.loadError) || !displaySrc
+    : failedSignature === currentFailureSignature || Boolean(photo.loadError) || !displaySrc;
 
-  const translateX = scale > 1.001 ? pan.x : dragOffset.x;
-  const translateY = scale > 1.001 ? pan.y : dragOffset.y;
-  const renderScale =
-    scale > 1.001 ? scale : Math.max(0.92, 1 - dragOffset.y / 1400);
+  // Garantía estricta: jamás renderizar una hoja saliente que coincida con la foto activa.
+  const activeTurningPage = shouldRenderTurningPage(turningPage, photo)
+    ? turningPage
+    : null;
+
+  const activeTransitionAttr = activeTurningPage
+    ? activeTurningPage.direction === 'next'
+      ? 'page-turn-next'
+      : 'page-turn-prev'
+    : 'steady';
+
+  const effectiveVideoDuration =
+    videoDuration > 0 ? videoDuration : photo.durationSeconds ?? 0;
 
   return (
     <div
@@ -434,41 +513,293 @@ export function PhotoViewer({
       tabIndex={-1}
       role="dialog"
       aria-modal="true"
-      aria-label="Visor de fotografías a pantalla completa"
+      aria-label={isCurrentVideo ? 'Reproductor de vídeo a pantalla completa' : 'Visor de fotografías a pantalla completa'}
       data-testid="photo-viewer"
-      data-zoom-scale={scale.toFixed(2)}
-      className="fixed inset-0 z-50 flex h-dvh w-screen touch-none select-none items-center justify-center overflow-hidden outline-none animate-viewer-backdrop"
-      style={{ backgroundColor: `rgba(5, 5, 4, ${backdropOpacity})` }}
+      data-media-type={isCurrentVideo ? 'video' : 'image'}
+      data-fixed-viewer="true"
+      data-photo-id={photo.id}
+      data-asset-key={photoAssetKey}
+      data-photo-index={currentIndex}
+      data-active-src={displaySrc}
+      data-turning-photo-id={activeTurningPage?.photoId ?? ''}
+      data-transition={activeTransitionAttr}
+      data-turn-direction={activeTurningPage?.direction ?? ''}
+      className="fixed inset-0 z-50 flex h-dvh w-screen touch-none select-none items-center justify-center overflow-hidden bg-viewer outline-none animate-viewer-backdrop"
       onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerEnd}
-      onPointerCancel={handlePointerEnd}
+      onClick={handleStageClick}
     >
-      <div
-        key={photo.id}
-        className={`flex h-full w-full items-center justify-center ${
-          isInteracting
-            ? ''
-            : 'transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] animate-viewer-media'
-        }`}
-        style={{
-          transform: `translate3d(${translateX}px, ${translateY}px, 0) scale(${renderScale})`,
-          transformOrigin: 'center center',
-        }}
-      >
-        {!mediaFailed ? (
-          <img
-            src={displaySrc}
-            alt={photo.alt}
-            draggable={false}
-            referrerPolicy="no-referrer"
-            onError={() => setFailedId(photo.id)}
-            className="h-full w-full max-h-full max-w-full object-contain"
-          />
+      {/* Escenario fijo y centrado: capas aisladas para impedir solapamientos 3D */}
+      <div className="viewer-page-stage relative flex h-full w-full touch-none items-center justify-center overflow-hidden bg-viewer">
+        {isCurrentVideo ? (
+          <div
+            className="flex h-full w-full touch-none flex-col bg-viewer"
+            data-testid="viewer-video-stage"
+          >
+            {/* Barra superior discreta exclusiva del reproductor de vídeo */}
+            <div
+              data-testid="viewer-video-topbar"
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerMove={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="flex w-full shrink-0 items-center justify-start bg-viewer px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2 sm:px-5"
+            >
+              <button
+                type="button"
+                data-testid="video-viewer-back-btn"
+                aria-label="Volver al álbum"
+                title="Volver al álbum"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleCloseViewerSafe({
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                  });
+                }}
+                className="press-feedback inline-flex h-11 w-11 items-center justify-center text-ink-body/85 transition-colors hover:text-accent focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                <ArrowLeft className="h-5 w-5 stroke-[1.6]" aria-hidden="true" />
+              </button>
+            </div>
+
+            {!mediaFailed ? (
+              <>
+                {/* Área central flexible: vídeo siempre completo, centrado y sin recortes ni controles encima */}
+                <div
+                  data-testid="viewer-video-frame"
+                  className="flex min-h-0 w-full flex-1 touch-none items-center justify-center overflow-hidden bg-viewer sm:px-5"
+                >
+                  <video
+                    key={photoAssetKey}
+                    ref={videoRef}
+                    src={displaySrc}
+                    poster={photo.thumbnailUrl || undefined}
+                    playsInline
+                    preload="metadata"
+                    data-testid="viewer-video-element"
+                    onPlay={() => setIsVideoPlaying(true)}
+                    onPause={() => setIsVideoPlaying(false)}
+                    onEnded={() => setIsVideoPlaying(false)}
+                    onTimeUpdate={(e) => setVideoTime(e.currentTarget.currentTime)}
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration;
+                      if (Number.isFinite(dur) && dur > 0) {
+                        setVideoDuration(dur);
+                      }
+                    }}
+                    onError={() => setVideoErrorSignature(currentFailureSignature)}
+                    className="h-full w-full max-h-full max-w-full touch-none object-contain"
+                  />
+                </div>
+
+                {/* Zona de controles dedicada debajo del vídeo, fuera del encuadre */}
+                <div
+                  data-testid="viewer-video-controls"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onPointerMove={(e) => e.stopPropagation()}
+                  onPointerUp={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full shrink-0 bg-viewer px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-5"
+                >
+                  <div className="mx-auto flex w-full max-w-[640px] flex-nowrap items-center gap-2 border border-accent/28 bg-surface px-2.5 py-2 sm:gap-3 sm:px-3.5 sm:py-2.5">
+                    <button
+                      type="button"
+                      data-testid="video-play-toggle"
+                      onClick={() => {
+                        const el = videoRef.current;
+                        if (!el) return;
+                        if (el.paused) {
+                          void el.play().catch(() => {});
+                        } else {
+                          el.pause();
+                        }
+                      }}
+                      aria-label={isVideoPlaying ? 'Pausar vídeo' : 'Reproducir vídeo'}
+                      className="press-feedback inline-flex h-10 w-10 shrink-0 items-center justify-center border border-accent/45 text-accent hover:border-accent hover:text-ink"
+                    >
+                      {isVideoPlaying ? (
+                        <Pause className="h-4 w-4 stroke-[1.7]" aria-hidden="true" />
+                      ) : (
+                        <Play className="h-4 w-4 translate-x-[1px] stroke-[1.7]" aria-hidden="true" />
+                      )}
+                    </button>
+
+                    <span
+                      className="font-editorial w-10 shrink-0 text-right text-[13.5px] text-ink-body tabular-lining"
+                      data-testid="video-time-current"
+                    >
+                      {formatVideoDuration(videoTime)}
+                    </span>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={effectiveVideoDuration > 0 ? effectiveVideoDuration : 1}
+                      step={0.1}
+                      value={Math.min(videoTime, effectiveVideoDuration > 0 ? effectiveVideoDuration : 1)}
+                      onChange={(e) => {
+                        const nextTime = Number(e.target.value);
+                        setVideoTime(nextTime);
+                        if (videoRef.current) {
+                          videoRef.current.currentTime = nextTime;
+                        }
+                      }}
+                      aria-label="Posición de reproducción del vídeo"
+                      data-testid="video-seek-bar"
+                      className="h-1 min-w-[72px] flex-1 cursor-pointer appearance-none bg-slider-track accent-accent"
+                    />
+
+                    <span
+                      className="font-editorial w-10 shrink-0 text-[13.5px] text-ink-muted tabular-lining"
+                      data-testid="video-time-duration"
+                    >
+                      {formatVideoDuration(effectiveVideoDuration)}
+                    </span>
+
+                    <button
+                      type="button"
+                      data-testid="video-mute-toggle"
+                      onClick={() => setIsVideoMuted((prev) => !prev)}
+                      aria-label={isVideoMuted ? 'Activar sonido' : 'Silenciar vídeo'}
+                      className="press-feedback inline-flex h-9 w-9 shrink-0 items-center justify-center text-accent/90 hover:text-ink"
+                    >
+                      {isVideoMuted || videoVolume === 0 ? (
+                        <VolumeX className="h-4 w-4 stroke-[1.6]" aria-hidden="true" />
+                      ) : (
+                        <Volume2 className="h-4 w-4 stroke-[1.6]" aria-hidden="true" />
+                      )}
+                    </button>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isVideoMuted ? 0 : videoVolume}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setVideoVolume(v);
+                        if (v > 0 && isVideoMuted) {
+                          setIsVideoMuted(false);
+                        }
+                      }}
+                      aria-label="Volumen del vídeo"
+                      data-testid="video-volume-slider"
+                      className="hidden h-1 w-16 cursor-pointer appearance-none bg-slider-track accent-accent sm:block"
+                    />
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="flex min-h-0 w-full flex-1 items-center justify-center px-6">
+                <div
+                  data-testid="video-playback-error"
+                  className="max-w-sm border border-accent/28 bg-surface px-6 py-5 text-center"
+                >
+                  <p className="font-editorial text-[18px] text-ink">
+                    No se puede reproducir este vídeo aquí
+                  </p>
+                  <p className="mt-2 font-editorial text-[14.5px] leading-relaxed text-ink-muted">
+                    El archivo sigue guardado de forma privada en tu dispositivo, pero este navegador no admite su códec.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
-          <span className="sr-only">
-            Fotografía local no disponible
-          </span>
+          <>
+            {/* Hoja saliente al retroceder: capa plana z-10 completamente aislada */}
+            {activeTurningPage && activeTurningPage.direction === 'prev' && (
+              <div
+                key={`under-prev-${activeTurningPage.token}`}
+                aria-hidden="true"
+                data-testid="viewer-underlay-prev"
+                className="viewer-page-underlay pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-viewer"
+              >
+                <img
+                  src={activeTurningPage.src}
+                  alt=""
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full max-h-full max-w-full object-contain opacity-95"
+                />
+              </div>
+            )}
+
+            {/* Capa activa aislada: siempre por encima (z-20) al retroceder y estable al terminar */}
+            <div
+              data-testid="viewer-active-layer"
+              className={`viewer-layer-isolated relative flex h-full w-full touch-none items-center justify-center ${
+                activeTurningPage?.direction === 'prev' ? 'z-20' : 'z-10'
+              }`}
+            >
+              <div
+                key={photoAssetKey}
+                onAnimationEnd={(e) => {
+                  if (e.target !== e.currentTarget || !activeTurningPage) {
+                    return;
+                  }
+                  if (activeTurningPage.direction === 'prev') {
+                    cancelTurnTransition(activeTurningPage.token);
+                  }
+                }}
+                className={`relative flex h-full w-full touch-none items-center justify-center bg-viewer ${
+                  activeTurningPage
+                    ? activeTurningPage.direction === 'prev'
+                      ? 'animate-viewer-page-in-prev shadow-[18px_0_46px_var(--theme-shadow)]'
+                      : 'animate-viewer-page-under-reveal'
+                    : 'opacity-100'
+                }`}
+              >
+                {!mediaFailed ? (
+                  <img
+                    key={photoAssetKey}
+                    src={displaySrc}
+                    alt={photo.alt}
+                    draggable={false}
+                    referrerPolicy="no-referrer"
+                    onError={() => setFailedSignature(currentFailureSignature)}
+                    className="h-full w-full max-h-full max-w-full touch-none object-contain"
+                  />
+                ) : (
+                  <span className="font-editorial text-[17px] italic text-ink-muted">
+                    Fotografía local no disponible
+                  </span>
+                )}
+                {activeTurningPage && activeTurningPage.direction === 'prev' && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 z-10 bg-gradient-to-r from-viewer/55 via-transparent to-viewer/25 animate-viewer-shadow-sweep"
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Hoja saliente al avanzar: capa aislada z-20 girando suavemente sobre el lomo izquierdo */}
+            {activeTurningPage && activeTurningPage.direction === 'next' && (
+              <div
+                key={`out-next-${activeTurningPage.token}`}
+                aria-hidden="true"
+                data-testid="viewer-overlay-next"
+                onAnimationEnd={(e) => {
+                  if (e.target === e.currentTarget) {
+                    cancelTurnTransition(activeTurningPage.token);
+                  }
+                }}
+                className="viewer-layer-isolated pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-viewer shadow-[20px_0_50px_var(--theme-shadow)] animate-viewer-page-out-next"
+              >
+                <img
+                  src={activeTurningPage.src}
+                  alt=""
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  className="h-full w-full max-h-full max-w-full object-contain"
+                />
+                <div className="pointer-events-none absolute inset-0 z-10 bg-gradient-to-r from-viewer/52 via-transparent to-viewer/62 animate-viewer-shadow-cast" />
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
