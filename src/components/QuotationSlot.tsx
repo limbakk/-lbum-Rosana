@@ -13,12 +13,12 @@ interface QuotationSlotProps {
 function getResponsiveQuoteTypography(text: string): string {
   const length = text.trim().length;
   if (length <= 42) {
-    return 'text-[23.5px] sm:text-[25.5px] leading-[1.5]';
+    return 'text-[30px] sm:text-[33px] leading-[1.35]';
   }
   if (length <= 78) {
-    return 'text-[20.5px] sm:text-[22.5px] leading-[1.48]';
+    return 'text-[26px] sm:text-[29px] leading-[1.38]';
   }
-  return 'text-[18px] sm:text-[20px] leading-[1.46]';
+  return 'text-[23px] sm:text-[25px] leading-[1.4]';
 }
 
 export function QuotationSlot({
@@ -32,7 +32,8 @@ export function QuotationSlot({
 
   return (
     <article
-      className={`${PORTRAIT_CARD_CLASSES} shrink-0`}
+      className={`${PORTRAIT_CARD_CLASSES} shrink-0 snap-center`}
+      data-carousel-item="true"
       data-testid="quotation-slot"
       data-quote-id={quotation.id}
     >

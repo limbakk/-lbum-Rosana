@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlbumCarousel } from './components/AlbumCarousel';
 import { EditorialMasthead } from './components/EditorialMasthead';
 import { FavoritesView } from './components/FavoritesView';
@@ -45,6 +45,14 @@ import {
   pickUniqueQuotation,
   resolveLastViewedPhotoIndex,
 } from './utils/albumLogic';
+import {
+  applyInstantHorizontalScroll,
+  applyInstantVerticalScroll,
+  computeScrollTopToCenterRect,
+  getLiveViewportBounds,
+  getSafeAreaInsets,
+  runPreOpenAlignment,
+} from './utils/carouselPositioning';
 import { parseAlbumEntryRoute } from './utils/nfcRouting';
 
 const FAVORITES_VIEWER_KEY = '__favorites__';
@@ -89,6 +97,16 @@ export default function App() {
   );
   const [localNotice, setLocalNotice] = useState<UploadFeedbackMessage | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const pendingAlignCleanupRef = useRef<(() => void) | null>(null);
+  const pendingRestoreRafRef = useRef<number | null>(null);
+  const pendingRestoreCleanupRef = useRef<(() => void) | null>(null);
+  const pendingCloseRestoreRef = useRef<{
+    albumId: string;
+    photoId: string | null;
+    photoIndex: number;
+    windowScrollY: number;
+    scrollLeft: number;
+  } | null>(null);
 
   const privacy = usePrivacyLock();
   const ambientMusic = useAmbientMusic(appPreferences.music, privacy.isLocked);
@@ -177,6 +195,9 @@ export default function App() {
   // Cierra el visor y paneles abiertos si el álbum se bloquea por inactividad.
   useEffect(() => {
     if (privacy.isLocked) {
+      pendingAlignCleanupRef.current?.();
+      pendingAlignCleanupRef.current = null;
+      pendingCloseRestoreRef.current = null;
       setIntroState('closed');
       setViewer(CLOSED_VIEWER);
       setActionTarget(null);
@@ -277,17 +298,161 @@ export default function App() {
     [],
   );
 
-  const handleOpenPhoto = useCallback((position: CarouselReturnPosition) => {
-    setViewer({
-      isOpen: true,
-      albumId: position.albumId,
-      photoIndex: position.photoIndex,
-      lastViewedPhotoId: position.photoId ?? null,
-      turnDirection: null,
-      turnToken: 0,
-      returnPosition: position,
-    });
+  const cancelPendingAlign = useCallback(() => {
+    if (pendingAlignCleanupRef.current) {
+      pendingAlignCleanupRef.current();
+      pendingAlignCleanupRef.current = null;
+    }
   }, []);
+
+  const cancelPendingRestore = useCallback(() => {
+    if (pendingRestoreRafRef.current !== null) {
+      window.cancelAnimationFrame(pendingRestoreRafRef.current);
+      pendingRestoreRafRef.current = null;
+    }
+    if (pendingRestoreCleanupRef.current) {
+      pendingRestoreCleanupRef.current();
+      pendingRestoreCleanupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingAlign();
+      cancelPendingRestore();
+    };
+  }, [cancelPendingAlign, cancelPendingRestore]);
+
+  const alignAndOpenViewer = useCallback(
+    (position: CarouselReturnPosition) => {
+      cancelPendingAlign();
+      cancelPendingRestore();
+      pendingCloseRestoreRef.current = null;
+
+      const targetPhotoId = position.photoId ?? null;
+      const triggerButton = targetPhotoId
+        ? photoButtonMapRef.current.get(`${position.albumId}:${targetPhotoId}`) ?? null
+        : null;
+      const itemWrapper =
+        triggerButton?.closest<HTMLElement>('[data-carousel-item="true"]') ?? null;
+      const scroller = itemWrapper
+        ? scrollerMapRef.current.get(position.albumId) ?? null
+        : null;
+      const frameEl =
+        triggerButton?.querySelector<HTMLElement>('[data-photo-frame-box="true"]') ??
+        triggerButton;
+
+      const openNow = (finalY: number, finalLeft: number) => {
+        pendingAlignCleanupRef.current = null;
+        setViewer({
+          isOpen: true,
+          albumId: position.albumId,
+          photoIndex: position.photoIndex,
+          lastViewedPhotoId: targetPhotoId,
+          turnDirection: null,
+          turnToken: 0,
+          returnPosition: {
+            ...position,
+            windowScrollY: finalY,
+            scrollLeft: finalLeft,
+          },
+        });
+      };
+
+      if (!frameEl) {
+        openNow(
+          Number.isFinite(position.windowScrollY)
+            ? position.windowScrollY
+            : window.scrollY,
+          scroller ? scroller.scrollLeft : position.scrollLeft,
+        );
+        return;
+      }
+
+      const frameRect = frameEl.getBoundingClientRect();
+      const liveViewport = getLiveViewportBounds();
+      const safeInsets = getSafeAreaInsets();
+      const targetScrollY = computeScrollTopToCenterRect(
+        window.scrollY,
+        frameRect.top,
+        frameRect.height,
+        liveViewport.top,
+        liveViewport.height,
+        document.documentElement.scrollHeight,
+        window.innerHeight,
+        safeInsets.top,
+        safeInsets.bottom,
+      );
+
+      let targetScrollLeft: number | null = null;
+      if (scroller && itemWrapper) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const itemRect = itemWrapper.getBoundingClientRect();
+        const itemLeftInScroll =
+          itemRect.left - scrollerRect.left + scroller.scrollLeft;
+        targetScrollLeft = computeScrollLeftToCenterItem(
+          scroller.scrollLeft,
+          scroller.clientWidth,
+          scroller.scrollWidth,
+          itemLeftInScroll,
+          itemRect.width,
+        );
+      }
+
+      const reduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      const onUserInterrupt = () => {
+        cancelPendingAlign();
+      };
+      window.addEventListener('pointerdown', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+      window.addEventListener('touchstart', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+      window.addEventListener('wheel', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+
+      const removeInterruptListeners = () => {
+        window.removeEventListener('pointerdown', onUserInterrupt);
+        window.removeEventListener('touchstart', onUserInterrupt);
+        window.removeEventListener('wheel', onUserInterrupt);
+      };
+
+      let cancelRunner: (() => void) | null = null;
+      pendingAlignCleanupRef.current = () => {
+        removeInterruptListeners();
+        cancelRunner?.();
+        cancelRunner = null;
+      };
+
+      cancelRunner = runPreOpenAlignment({
+        targetScrollY,
+        scroller,
+        targetScrollLeft,
+        reducedMotion: reduced,
+        onComplete: ({ windowScrollY, scrollLeft }) => {
+          removeInterruptListeners();
+          cancelRunner = null;
+          openNow(windowScrollY, scrollLeft);
+        },
+      });
+    },
+    [cancelPendingAlign, cancelPendingRestore],
+  );
+
+  const handleOpenPhoto = useCallback(
+    (position: CarouselReturnPosition) => {
+      alignAndOpenViewer(position);
+    },
+    [alignAndOpenViewer],
+  );
 
   const handleOpenPhotoActions = useCallback(
     (albumId: string, photo: PhotoItem, photoIndex: number) => {
@@ -352,6 +517,8 @@ export default function App() {
   }, [viewer.albumId, favoriteEntries, activeAlbum]);
 
   const handleCloseViewer = useCallback(() => {
+    cancelPendingAlign();
+    cancelPendingRestore();
     const restore = viewer.returnPosition;
     const targetAlbumId = viewer.albumId ?? restore?.albumId ?? null;
     const resolvedIndex = resolveLastViewedPhotoIndex(
@@ -365,49 +532,28 @@ export default function App() {
       restore?.photoId ??
       null;
 
-    setViewer(CLOSED_VIEWER);
-
-    if (!targetAlbumId) {
-      return;
+    if (targetAlbumId) {
+      pendingCloseRestoreRef.current = {
+        albumId: targetAlbumId,
+        photoId: targetPhotoId,
+        photoIndex: resolvedIndex,
+        windowScrollY:
+          restore && Number.isFinite(restore.windowScrollY)
+            ? restore.windowScrollY
+            : window.scrollY,
+        scrollLeft:
+          restore && Number.isFinite(restore.scrollLeft)
+            ? restore.scrollLeft
+            : 0,
+      };
+    } else {
+      pendingCloseRestoreRef.current = null;
     }
 
-    window.requestAnimationFrame(() => {
-      if (restore) {
-        window.scrollTo({ top: restore.windowScrollY, behavior: 'instant' });
-      }
-      const triggerButton = targetPhotoId
-        ? photoButtonMapRef.current.get(`${targetAlbumId}:${targetPhotoId}`)
-        : null;
-      const scroller = scrollerMapRef.current.get(targetAlbumId);
-
-      if (scroller && triggerButton) {
-        const scrollerRect = scroller.getBoundingClientRect();
-        const itemRect = triggerButton.getBoundingClientRect();
-        const itemLeftInScroll =
-          itemRect.left - scrollerRect.left + scroller.scrollLeft;
-        const targetScrollLeft = computeScrollLeftToCenterItem(
-          scroller.scrollLeft,
-          scroller.clientWidth,
-          scroller.scrollWidth,
-          itemLeftInScroll,
-          itemRect.width,
-        );
-        if (Math.abs(targetScrollLeft - scroller.scrollLeft) > 2) {
-          const reduced =
-            typeof window.matchMedia === 'function' &&
-            window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          scroller.scrollTo({
-            left: targetScrollLeft,
-            behavior: reduced ? 'instant' : 'smooth',
-          });
-        }
-      } else if (scroller && restore) {
-        scroller.scrollTo({ left: restore.scrollLeft, behavior: 'instant' });
-      }
-
-      triggerButton?.focus({ preventScroll: true });
-    });
+    setViewer(CLOSED_VIEWER);
   }, [
+    cancelPendingAlign,
+    cancelPendingRestore,
     viewer.returnPosition,
     viewer.albumId,
     viewer.lastViewedPhotoId,
@@ -415,25 +561,111 @@ export default function App() {
     activeViewerPhotos,
   ]);
 
+  // Restauración inmediata previa al pintado al cerrar el visor:
+  // se ejecuta síncronamente justo después de que PhotoViewer libere el body fijo,
+  // evitando cualquier destello del primer elemento o viaje animado por el carrusel.
+  useLayoutEffect(() => {
+    if (viewer.isOpen) {
+      return;
+    }
+    const restore = pendingCloseRestoreRef.current;
+    if (!restore) {
+      return;
+    }
+    pendingCloseRestoreRef.current = null;
+
+    if (Math.abs(window.scrollY - restore.windowScrollY) > 1) {
+      applyInstantVerticalScroll(restore.windowScrollY);
+    }
+
+    const triggerButton = restore.photoId
+      ? photoButtonMapRef.current.get(`${restore.albumId}:${restore.photoId}`) ?? null
+      : null;
+    const itemWrapper =
+      triggerButton?.closest<HTMLElement>('[data-carousel-item="true"]') ?? null;
+    const scroller = scrollerMapRef.current.get(restore.albumId) ?? null;
+
+    const computeExactTargetScrollLeft = (
+      activeScroller: HTMLElement,
+      activeItem: HTMLElement | null,
+    ): number => {
+      if (activeItem) {
+        const scrollerRect = activeScroller.getBoundingClientRect();
+        const itemRect = activeItem.getBoundingClientRect();
+        const itemLeftInScroll =
+          itemRect.left - scrollerRect.left + activeScroller.scrollLeft;
+        const maxScroll = Math.max(
+          0,
+          activeScroller.scrollWidth - activeScroller.clientWidth,
+        );
+        const rawTarget =
+          itemLeftInScroll + itemRect.width / 2 - activeScroller.clientWidth / 2;
+        return Math.round(Math.min(maxScroll, Math.max(0, rawTarget)));
+      }
+      return restore.scrollLeft;
+    };
+
+    let restoreSnapStyles: (() => void) | null = null;
+    if (scroller && itemWrapper) {
+      const targetScrollLeft = computeExactTargetScrollLeft(scroller, itemWrapper);
+      restoreSnapStyles = applyInstantHorizontalScroll(scroller, targetScrollLeft);
+    } else if (scroller) {
+      restoreSnapStyles = applyInstantHorizontalScroll(scroller, restore.scrollLeft);
+    }
+
+    triggerButton?.focus({ preventScroll: true });
+
+    if (restoreSnapStyles && scroller) {
+      const onUserInterrupt = () => {
+        cancelPendingRestore();
+      };
+      window.addEventListener('pointerdown', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+      window.addEventListener('touchstart', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+      window.addEventListener('wheel', onUserInterrupt, {
+        passive: true,
+        once: true,
+      });
+      pendingRestoreCleanupRef.current = () => {
+        window.removeEventListener('pointerdown', onUserInterrupt);
+        window.removeEventListener('touchstart', onUserInterrupt);
+        window.removeEventListener('wheel', onUserInterrupt);
+        restoreSnapStyles?.();
+        restoreSnapStyles = null;
+      };
+
+      pendingRestoreRafRef.current = window.requestAnimationFrame(() => {
+        pendingRestoreRafRef.current = null;
+        if (itemWrapper) {
+          const settledTarget = computeExactTargetScrollLeft(scroller, itemWrapper);
+          if (Math.abs(scroller.scrollLeft - settledTarget) > 1) {
+            scroller.scrollLeft = settledTarget;
+          }
+        }
+        if (Math.abs(window.scrollY - restore.windowScrollY) > 1) {
+          applyInstantVerticalScroll(restore.windowScrollY);
+        }
+        cancelPendingRestore();
+      });
+    }
+  }, [viewer.isOpen, cancelPendingRestore]);
+
   const handleOpenFavoritePhoto = useCallback(
     (index: number, photoId: string, scrollLeft: number, windowScrollY: number) => {
-      setViewer({
-        isOpen: true,
+      alignAndOpenViewer({
         albumId: FAVORITES_VIEWER_KEY,
+        scrollLeft,
+        windowScrollY,
         photoIndex: index,
-        lastViewedPhotoId: photoId,
-        turnDirection: null,
-        turnToken: 0,
-        returnPosition: {
-          albumId: FAVORITES_VIEWER_KEY,
-          scrollLeft,
-          windowScrollY,
-          photoIndex: index,
-          photoId,
-        },
+        photoId,
       });
     },
-    [],
+    [alignAndOpenViewer],
   );
 
   const actionSourceAlbum = useMemo(

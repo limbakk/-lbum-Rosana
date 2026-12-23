@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import type { PhotoItem } from '../types/album';
+import { applyInstantVerticalScroll } from '../utils/carouselPositioning';
 import { formatVideoDuration, isVideoItem } from '../utils/mediaHelpers';
 import {
   getViewerAssetKey,
+  preloadAndDecodeImage,
   resolveNextPointerStart,
   resolveViewerDisplaySrc,
   resolveViewerPointerAction,
   shouldAllowViewerClickClose,
-  shouldRenderTurningPage,
   suppressFollowingGhostClick,
   type ViewerPointerStart,
 } from '../utils/viewerGestures';
@@ -24,36 +25,10 @@ interface PhotoViewerProps {
   resolveOriginalPhotoUrl: (photo: PhotoItem) => Promise<string>;
 }
 
-interface TurningPageState {
-  photoId: string;
-  assetKey: string;
-  src: string;
-  direction: 'next' | 'prev';
-  token: number;
-}
-
-interface DisplayedSnapshot {
-  photoId: string;
-  assetKey: string;
-  isVideo: boolean;
-  src: string;
-}
-
-const PAGE_TURN_SAFETY_MS = 380;
-
-function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || !window.matchMedia) {
-    return false;
-  }
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
 export function PhotoViewer({
   isOpen,
   photos,
   currentIndex,
-  turnDirection = null,
-  turnToken = 0,
   onClose,
   onNavigate,
   resolveOriginalPhotoUrl,
@@ -67,7 +42,8 @@ export function PhotoViewer({
   // para evitar arrastrar errores o URLs revocadas tras reemplazar una fotografía.
   const [failedSignature, setFailedSignature] = useState<string | null>(null);
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
-  const [turningPage, setTurningPage] = useState<TurningPageState | null>(null);
+  const resolvedUrlsRef = useRef<Record<string, string>>({});
+  resolvedUrlsRef.current = resolvedUrls;
 
   // Estado del reproductor editorial de vídeo integrado.
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
@@ -77,10 +53,6 @@ export function PhotoViewer({
   const [isVideoMuted, setIsVideoMuted] = useState(false);
   const [videoErrorSignature, setVideoErrorSignature] = useState<string | null>(null);
 
-  const prevDisplayedRef = useRef<DisplayedSnapshot | null>(null);
-  const fadeTimerRef = useRef<number | null>(null);
-  const localTurnTokenRef = useRef(0);
-  const activeTurnTokenRef = useRef<number | null>(null);
   const openedAtRef = useRef<number>(0);
   const lastSwipeHandledAtRef = useRef<number>(0);
 
@@ -88,18 +60,6 @@ export function PhotoViewer({
   const photoAssetKey = photo ? getViewerAssetKey(photo) : '';
   const isCurrentVideo = Boolean(photo && isVideoItem(photo));
   const hasMultiple = photos.length > 1;
-
-  const cancelTurnTransition = useCallback((targetToken?: number) => {
-    if (targetToken !== undefined && activeTurnTokenRef.current !== targetToken) {
-      return;
-    }
-    if (fadeTimerRef.current !== null) {
-      window.clearTimeout(fadeTimerRef.current);
-      fadeTimerRef.current = null;
-    }
-    activeTurnTokenRef.current = null;
-    setTurningPage(null);
-  }, []);
 
   const pauseAndResetVideo = useCallback(() => {
     const el = videoRef.current;
@@ -121,7 +81,7 @@ export function PhotoViewer({
     swipeStartRef.current = null;
   }, []);
 
-  // Restablece el estado al cambiar de fotografía y ejecuta la vuelta de hoja en capas aisladas.
+  // Restablece los gestos y el estado de vídeo al cambiar de elemento o cerrar el visor.
   useEffect(() => {
     clearActiveGesture();
     setVideoTime(0);
@@ -130,88 +90,8 @@ export function PhotoViewer({
 
     if (!isOpen || !photo) {
       pauseAndResetVideo();
-      cancelTurnTransition();
-      prevDisplayedRef.current = null;
-      return;
     }
-
-    const prev = prevDisplayedRef.current;
-    const currentIsVideo = isVideoItem(photo);
-    const currentSrc = resolveViewerDisplaySrc(photo, resolvedUrls);
-    const currentAssetKey = getViewerAssetKey(photo);
-
-    const shouldAnimateTurn =
-      Boolean(prev) &&
-      prev!.photoId !== photo.id &&
-      prev!.assetKey !== currentAssetKey &&
-      !prev!.isVideo &&
-      !currentIsVideo &&
-      Boolean(prev!.src) &&
-      !prefersReducedMotion();
-
-    if (shouldAnimateTurn && prev) {
-      const nextToken =
-        turnToken > 0
-          ? Math.max(turnToken, localTurnTokenRef.current + 1)
-          : localTurnTokenRef.current + 1;
-      localTurnTokenRef.current = nextToken;
-
-      const direction: 'next' | 'prev' = turnDirection === 'prev' ? 'prev' : 'next';
-      if (fadeTimerRef.current !== null) {
-        window.clearTimeout(fadeTimerRef.current);
-      }
-      activeTurnTokenRef.current = nextToken;
-      setTurningPage({
-        photoId: prev.photoId,
-        assetKey: prev.assetKey,
-        src: prev.src,
-        direction,
-        token: nextToken,
-      });
-      // Temporizador de seguridad: garantiza que ninguna hoja quede bloqueada ni superpuesta.
-      fadeTimerRef.current = window.setTimeout(() => {
-        cancelTurnTransition(nextToken);
-      }, PAGE_TURN_SAFETY_MS);
-    } else {
-      cancelTurnTransition();
-    }
-
-    if (currentSrc) {
-      prevDisplayedRef.current = {
-        photoId: photo.id,
-        assetKey: currentAssetKey,
-        isVideo: currentIsVideo,
-        src: currentSrc,
-      };
-    } else {
-      prevDisplayedRef.current = null;
-    }
-  }, [
-    photo?.id,
-    photoAssetKey,
-    isOpen,
-    turnDirection,
-    turnToken,
-    pauseAndResetVideo,
-    cancelTurnTransition,
-    clearActiveGesture,
-  ]);
-
-  // Mantiene sincronizada la última URL resuelta del elemento actual para el giro de página.
-  useEffect(() => {
-    if (!isOpen || !photo) {
-      return;
-    }
-    const currentSrc = resolveViewerDisplaySrc(photo, resolvedUrls);
-    if (currentSrc) {
-      prevDisplayedRef.current = {
-        photoId: photo.id,
-        assetKey: getViewerAssetKey(photo),
-        isVideo: isVideoItem(photo),
-        src: currentSrc,
-      };
-    }
-  }, [isOpen, photo, resolvedUrls]);
+  }, [photo?.id, photoAssetKey, isOpen, pauseAndResetVideo, clearActiveGesture]);
 
   // Recuperación garantizada ante pérdida de foco, cambio de pestaña o desmontaje.
   useEffect(() => {
@@ -225,7 +105,6 @@ export function PhotoViewer({
 
     const handleRecover = () => {
       clearActiveGesture();
-      cancelTurnTransition();
     };
 
     const handleVisibilityChange = () => {
@@ -244,7 +123,7 @@ export function PhotoViewer({
       handleRecover();
       pauseAndResetVideo();
     };
-  }, [isOpen, cancelTurnTransition, clearActiveGesture, pauseAndResetVideo]);
+  }, [isOpen, clearActiveGesture, pauseAndResetVideo]);
 
   // Sincroniza volumen y silencio con el elemento <video>.
   useEffect(() => {
@@ -256,7 +135,7 @@ export function PhotoViewer({
     el.muted = isVideoMuted;
   }, [videoVolume, isVideoMuted, photoAssetKey, isOpen]);
 
-  // Hidratación diferida del original y precarga silenciosa de las fotos vecinas por `assetKey`.
+  // Hidratación diferida del original y precarga/decodificación silenciosa de fotos vecinas por `assetKey`.
   useEffect(() => {
     if (!isOpen || photos.length === 0) {
       return;
@@ -274,8 +153,19 @@ export function PhotoViewer({
         continue;
       }
       const key = getViewerAssetKey(candidate);
-      resolveOriginalPhotoUrl(candidate).then((url) => {
-        if (active && url) {
+      const isCandidateVideo = isVideoItem(candidate);
+      void resolveOriginalPhotoUrl(candidate).then(async (url) => {
+        if (!active || !url || resolvedUrlsRef.current[key] === url) {
+          return;
+        }
+        if (isCandidateVideo) {
+          setResolvedUrls((prev) =>
+            prev[key] === url ? prev : { ...prev, [key]: url },
+          );
+          return;
+        }
+        const ready = await preloadAndDecodeImage(url);
+        if (active && ready) {
           setResolvedUrls((prev) =>
             prev[key] === url ? prev : { ...prev, [key]: url },
           );
@@ -291,23 +181,61 @@ export function PhotoViewer({
   const handleCloseViewerSafe = useCallback(
     (ghostClickOrigin?: { clientX: number; clientY: number }) => {
       clearActiveGesture();
-      cancelTurnTransition();
       pauseAndResetVideo();
       if (ghostClickOrigin) {
         suppressFollowingGhostClick(ghostClickOrigin.clientX, ghostClickOrigin.clientY);
       }
       onClose();
     },
-    [cancelTurnTransition, clearActiveGesture, pauseAndResetVideo, onClose],
+    [clearActiveGesture, pauseAndResetVideo, onClose],
   );
 
-  // Bloqueo del scroll del documento y atajos de teclado (Escape, flechas, espacio en vídeo).
+  // Bloqueo estable del scroll del documento exclusivamente mientras el visor está abierto
+  // en useLayoutEffect para restaurar la posición exacta antes del pintado al cerrar
+  // (independiente de la navegación entre fotos y vídeos para evitar saltos verticales en móvil).
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+    const savedScrollY = window.scrollY;
+    const bodyEl = document.body;
+    const previousBodyPosition = bodyEl.style.position;
+    const previousBodyTop = bodyEl.style.top;
+    const previousBodyLeft = bodyEl.style.left;
+    const previousBodyRight = bodyEl.style.right;
+    const previousBodyWidth = bodyEl.style.width;
+    const previousBodyOverflow = bodyEl.style.overflow;
+    const previousBodyOverflowAnchor = bodyEl.style.overflowAnchor;
+
+    bodyEl.style.overflow = 'hidden';
+    bodyEl.style.overflowAnchor = 'none';
+    bodyEl.style.position = 'fixed';
+    bodyEl.style.top = `-${savedScrollY}px`;
+    bodyEl.style.left = '0';
+    bodyEl.style.right = '0';
+    bodyEl.style.width = '100%';
+
+    stageRef.current?.focus({ preventScroll: true });
+
+    return () => {
+      bodyEl.style.position = previousBodyPosition;
+      bodyEl.style.top = previousBodyTop;
+      bodyEl.style.left = previousBodyLeft;
+      bodyEl.style.right = previousBodyRight;
+      bodyEl.style.width = previousBodyWidth;
+      bodyEl.style.overflow = previousBodyOverflow;
+      bodyEl.style.overflowAnchor = previousBodyOverflowAnchor;
+
+      // Restaura el desplazamiento vertical exacto antes del primer fotograma sin animación heredada.
+      applyInstantVerticalScroll(savedScrollY);
+    };
+  }, [isOpen]);
+
+  // Atajos de teclado (Escape, flechas, espacio en vídeo) independientes del bloqueo de scroll.
   useEffect(() => {
     if (!isOpen) {
       return;
     }
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -315,12 +243,10 @@ export function PhotoViewer({
         handleCloseViewerSafe();
       } else if (event.key === 'ArrowRight' && hasMultiple) {
         event.preventDefault();
-        cancelTurnTransition();
         pauseAndResetVideo();
         onNavigate('next');
       } else if (event.key === 'ArrowLeft' && hasMultiple) {
         event.preventDefault();
-        cancelTurnTransition();
         pauseAndResetVideo();
         onNavigate('prev');
       } else if (event.key === ' ' && isCurrentVideo && videoRef.current) {
@@ -335,10 +261,7 @@ export function PhotoViewer({
     };
 
     window.addEventListener('keydown', handleKeyDown);
-    stageRef.current?.focus({ preventScroll: true });
-
     return () => {
-      document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [
@@ -347,7 +270,6 @@ export function PhotoViewer({
     isCurrentVideo,
     handleCloseViewerSafe,
     onNavigate,
-    cancelTurnTransition,
     pauseAndResetVideo,
   ]);
 
@@ -388,18 +310,15 @@ export function PhotoViewer({
         });
       } else if (action === 'next' && hasMultiple) {
         lastSwipeHandledAtRef.current = performance.now();
-        cancelTurnTransition();
         pauseAndResetVideo();
         onNavigate('next');
       } else if (action === 'prev' && hasMultiple) {
         lastSwipeHandledAtRef.current = performance.now();
-        cancelTurnTransition();
         pauseAndResetVideo();
         onNavigate('prev');
       }
     },
     [
-      cancelTurnTransition,
       clearActiveGesture,
       handleCloseViewerSafe,
       hasMultiple,
@@ -414,9 +333,8 @@ export function PhotoViewer({
       if (swipeStartRef.current?.pointerId === event.pointerId) {
         clearActiveGesture();
       }
-      cancelTurnTransition();
     },
-    [cancelTurnTransition, clearActiveGesture],
+    [clearActiveGesture],
   );
 
   // Gestos sin desplazamiento ni zoom mediante listeners en fase de captura en window.
@@ -493,17 +411,6 @@ export function PhotoViewer({
     ? videoErrorSignature === currentFailureSignature || Boolean(photo.loadError) || !displaySrc
     : failedSignature === currentFailureSignature || Boolean(photo.loadError) || !displaySrc;
 
-  // Garantía estricta: jamás renderizar una hoja saliente que coincida con la foto activa.
-  const activeTurningPage = shouldRenderTurningPage(turningPage, photo)
-    ? turningPage
-    : null;
-
-  const activeTransitionAttr = activeTurningPage
-    ? activeTurningPage.direction === 'next'
-      ? 'page-turn-next'
-      : 'page-turn-prev'
-    : 'steady';
-
   const effectiveVideoDuration =
     videoDuration > 0 ? videoDuration : photo.durationSeconds ?? 0;
 
@@ -521,14 +428,13 @@ export function PhotoViewer({
       data-asset-key={photoAssetKey}
       data-photo-index={currentIndex}
       data-active-src={displaySrc}
-      data-turning-photo-id={activeTurningPage?.photoId ?? ''}
-      data-transition={activeTransitionAttr}
-      data-turn-direction={activeTurningPage?.direction ?? ''}
-      className="fixed inset-0 z-50 flex h-dvh w-screen touch-none select-none items-center justify-center overflow-hidden bg-viewer outline-none animate-viewer-backdrop"
+      data-transition="none"
+      data-turn-direction=""
+      className="fixed inset-0 z-50 flex h-dvh w-screen touch-none select-none items-center justify-center overflow-hidden bg-viewer opacity-100 outline-none"
       onPointerDown={handlePointerDown}
       onClick={handleStageClick}
     >
-      {/* Escenario fijo y centrado: capas aisladas para impedir solapamientos 3D */}
+      {/* Escenario fijo y opaco: renderiza únicamente el elemento actual sin doble exposición */}
       <div className="viewer-page-stage relative flex h-full w-full touch-none items-center justify-center overflow-hidden bg-viewer">
         {isCurrentVideo ? (
           <div
@@ -708,98 +614,28 @@ export function PhotoViewer({
             )}
           </div>
         ) : (
-          <>
-            {/* Hoja saliente al retroceder: capa plana z-10 completamente aislada */}
-            {activeTurningPage && activeTurningPage.direction === 'prev' && (
-              <div
-                key={`under-prev-${activeTurningPage.token}`}
-                aria-hidden="true"
-                data-testid="viewer-underlay-prev"
-                className="viewer-page-underlay pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-viewer"
-              >
-                <img
-                  src={activeTurningPage.src}
-                  alt=""
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full max-h-full max-w-full object-contain opacity-95"
-                />
-              </div>
-            )}
-
-            {/* Capa activa aislada: siempre por encima (z-20) al retroceder y estable al terminar */}
-            <div
-              data-testid="viewer-active-layer"
-              className={`viewer-layer-isolated relative flex h-full w-full touch-none items-center justify-center ${
-                activeTurningPage?.direction === 'prev' ? 'z-20' : 'z-10'
-              }`}
-            >
-              <div
+          /* Única imagen activa opaca e instantánea: cero animaciones, deslizamientos ni transiciones */
+          <div
+            data-testid="viewer-active-layer"
+            className="viewer-layer-isolated relative flex h-full w-full touch-none items-center justify-center overflow-hidden bg-viewer opacity-100"
+          >
+            {!mediaFailed ? (
+              <img
                 key={photoAssetKey}
-                onAnimationEnd={(e) => {
-                  if (e.target !== e.currentTarget || !activeTurningPage) {
-                    return;
-                  }
-                  if (activeTurningPage.direction === 'prev') {
-                    cancelTurnTransition(activeTurningPage.token);
-                  }
-                }}
-                className={`relative flex h-full w-full touch-none items-center justify-center bg-viewer ${
-                  activeTurningPage
-                    ? activeTurningPage.direction === 'prev'
-                      ? 'animate-viewer-page-in-prev shadow-[18px_0_46px_var(--theme-shadow)]'
-                      : 'animate-viewer-page-under-reveal'
-                    : 'opacity-100'
-                }`}
-              >
-                {!mediaFailed ? (
-                  <img
-                    key={photoAssetKey}
-                    src={displaySrc}
-                    alt={photo.alt}
-                    draggable={false}
-                    referrerPolicy="no-referrer"
-                    onError={() => setFailedSignature(currentFailureSignature)}
-                    className="h-full w-full max-h-full max-w-full touch-none object-contain"
-                  />
-                ) : (
-                  <span className="font-editorial text-[17px] italic text-ink-muted">
-                    Fotografía local no disponible
-                  </span>
-                )}
-                {activeTurningPage && activeTurningPage.direction === 'prev' && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 z-10 bg-gradient-to-r from-viewer/55 via-transparent to-viewer/25 animate-viewer-shadow-sweep"
-                  />
-                )}
-              </div>
-            </div>
-
-            {/* Hoja saliente al avanzar: capa aislada z-20 girando suavemente sobre el lomo izquierdo */}
-            {activeTurningPage && activeTurningPage.direction === 'next' && (
-              <div
-                key={`out-next-${activeTurningPage.token}`}
-                aria-hidden="true"
-                data-testid="viewer-overlay-next"
-                onAnimationEnd={(e) => {
-                  if (e.target === e.currentTarget) {
-                    cancelTurnTransition(activeTurningPage.token);
-                  }
-                }}
-                className="viewer-layer-isolated pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-viewer shadow-[20px_0_50px_var(--theme-shadow)] animate-viewer-page-out-next"
-              >
-                <img
-                  src={activeTurningPage.src}
-                  alt=""
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full max-h-full max-w-full object-contain"
-                />
-                <div className="pointer-events-none absolute inset-0 z-10 bg-gradient-to-r from-viewer/52 via-transparent to-viewer/62 animate-viewer-shadow-cast" />
-              </div>
+                src={displaySrc}
+                alt={photo.alt}
+                decoding="sync"
+                draggable={false}
+                referrerPolicy="no-referrer"
+                onError={() => setFailedSignature(currentFailureSignature)}
+                className="h-full w-full max-h-full max-w-full touch-none object-contain opacity-100"
+              />
+            ) : (
+              <span className="font-editorial text-[17px] italic text-ink-muted">
+                Fotografía local no disponible
+              </span>
             )}
-          </>
+          </div>
         )}
       </div>
     </div>

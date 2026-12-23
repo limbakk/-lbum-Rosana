@@ -90,11 +90,11 @@ describe('onDemandIntroOverlay', () => {
     assert.equal(introSource.includes('INTRO_HOLD_MS'), false);
     assert.equal(introSource.includes('Entrar al álbum'), false);
 
-    // EB Garamond Medium Italic (weight 500) replaces La Belle Aurore globally with +7% presence
-    assert.match(indexHtml, /EB\+Garamond/);
+    // Voluta Script primary stack backed by Google Fonts WindSong Medium (weight 500, natural slant)
+    assert.match(indexHtml, /WindSong:wght@400;500/);
     assert.equal(indexHtml.includes('La+Belle+Aurore'), false);
-    assert.match(cssSource, /--font-hand:\s*"EB Garamond"/);
-    assert.match(cssSource, /\.font-handwritten\s*\{[\s\S]*font-style:\s*italic;[\s\S]*font-weight:\s*500;/);
+    assert.match(cssSource, /--font-hand:\s*"Voluta Script",\s*"WindSong"/);
+    assert.match(cssSource, /\.font-handwritten\s*\{[\s\S]*font-style:\s*normal;[\s\S]*font-weight:\s*500;/);
     assert.equal(cssSource.includes('La Belle Aurore'), false);
 
     const quoteSource = fs.readFileSync(
@@ -105,10 +105,16 @@ describe('onDemandIntroOverlay', () => {
       path.resolve(process.cwd(), 'src/components/FavoritesView.tsx'),
       'utf8',
     );
-    assert.match(quoteSource, /text-\[23\.5px\] sm:text-\[25\.5px\]/);
-    assert.match(mastheadSource, /text-\[21\.5px\] sm:text-\[23\.5px\]/);
-    assert.match(introSource, /clamp\(1\.23rem,4\.3vw,1\.48rem\)/);
-    assert.match(favSource, /text-\[22px\] sm:text-\[23\.5px\]/);
+    assert.match(quoteSource, /text-\[30px\] sm:text-\[33px\]/);
+    assert.match(mastheadSource, /font-handwritten/);
+    assert.equal(mastheadSource.includes('Un cuaderno privado de luz serena'), false);
+    assert.match(introSource, /Para Rosana, mi hermana más cercana\./);
+    assert.match(introSource, /Para los que estuvieron, para los que están y para los que estarán\./);
+    assert.match(introSource, /¡Te quiero Rosanita de mi corazón!/);
+    assert.equal(introSource.includes('Álbum fotográfico privado'), false);
+    assert.equal(introSource.includes('<h1'), false);
+    assert.match(introSource, /clamp\(1\.6rem,5\.4vw,2rem\)/);
+    assert.match(favSource, /text-\[27px\] sm:text-\[30px\]/);
 
     // Custom welcome portrait is strictly local (excluded from encrypted backups)
     const { WELCOME_PORTRAIT_PREF_KEY, validateWelcomeImageFile } = await import('./welcomePortrait');

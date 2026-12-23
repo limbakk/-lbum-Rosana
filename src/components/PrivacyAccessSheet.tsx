@@ -1106,8 +1106,10 @@ export function PrivacyAccessSheet({
                       </button>
                       {showIOSGuide && (
                         <p className="mt-2 font-editorial text-[14px] leading-relaxed text-ink-muted">
-                          1. Pulsa el botón <strong>Compartir</strong> en Safari.{' '}
-                          2. Elige <strong>Añadir a pantalla de inicio</strong>.
+                          1. Abre esta misma dirección en Safari.{' '}
+                          2. Pulsa <strong>Compartir</strong> y elige{' '}
+                          <strong>Añadir a pantalla de inicio</strong>.{' '}
+                          3. Ábrelo desde su icono para usarlo a pantalla completa y sin conexión.
                         </p>
                       )}
                     </>
@@ -1155,7 +1157,10 @@ export function PrivacyAccessSheet({
                   guardadas dentro del navegador se mantienen sin cifrado automático para
                   evitar pérdidas irreversibles. El álbum nunca solicita la ubicación del
                   dispositivo; solo conserva las coordenadas EXIF de la fotografía original
-                  o el lugar que escribas manualmente, sin enviarlos a servidores externos.
+                  o el lugar que escribas manualmente, sin enviarlos a servidores externos. En
+                  iPhone, Safari puede liberar datos locales si el dispositivo se queda sin
+                  espacio o al cambiar de teléfono, por lo que conviene guardar periódicamente
+                  una copia cifrada <strong>.rdlbackup</strong> en Archivos o AirDrop.
                 </p>
               </div>
 

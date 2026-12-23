@@ -582,6 +582,72 @@ export function computeScrollLeftToCenterItem(
   return clamped;
 }
 
+export interface CarouselItemMetric {
+  left: number;
+  width: number;
+}
+
+/**
+ * Calcula el relleno horizontal inicial y final para que tanto el primer como el
+ * último elemento del carrusel queden centrados en pantalla sin vacío excesivo.
+ */
+export function computeCarouselEdgePadding(
+  viewportWidth: number,
+  firstItemWidth: number,
+  lastItemWidth: number,
+  minPadding: number = 20,
+): { start: number; end: number } {
+  const safeMin = Math.max(0, Math.round(minPadding));
+  if (viewportWidth <= 0) {
+    return { start: safeMin, end: safeMin };
+  }
+  const safeFirst = Math.max(0, firstItemWidth);
+  const safeLast = Math.max(0, lastItemWidth);
+  return {
+    start: Math.round(Math.max(safeMin, (viewportWidth - safeFirst) / 2)),
+    end: Math.round(Math.max(safeMin, (viewportWidth - safeLast) / 2)),
+  };
+}
+
+/**
+ * Calcula el `scrollLeft` horizontal centrado del elemento adyacente (anterior o
+ * siguiente) a partir de la geometría real de cada tarjeta, evitando saltos fijos.
+ */
+export function computeAdjacentCenteredScrollLeft(
+  currentScrollLeft: number,
+  viewportWidth: number,
+  contentScrollWidth: number,
+  items: readonly CarouselItemMetric[],
+  direction: 'prev' | 'next',
+): number {
+  const safeCurrent = Math.max(0, currentScrollLeft);
+  const maxScroll = Math.max(0, contentScrollWidth - viewportWidth);
+  if (items.length === 0 || viewportWidth <= 0 || maxScroll <= 0) {
+    return Math.round(Math.min(maxScroll, safeCurrent));
+  }
+
+  const viewportCenter = safeCurrent + viewportWidth / 2;
+  let closestIdx = 0;
+  let closestDistance = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const center = item.left + Math.max(0, item.width) / 2;
+    const distance = Math.abs(center - viewportCenter);
+    if (distance < closestDistance) {
+      closestDistance = distance;
+      closestIdx = i;
+    }
+  }
+
+  const targetIdx =
+    direction === 'next'
+      ? Math.min(items.length - 1, closestIdx + 1)
+      : Math.max(0, closestIdx - 1);
+  const target = items[targetIdx];
+  const rawTarget = target.left + Math.max(0, target.width) / 2 - viewportWidth / 2;
+  return Math.round(Math.min(maxScroll, Math.max(0, rawTarget)));
+}
+
 /**
  * Elimina URLs temporales `blob:` y banderas en vuelo antes de guardar metadatos
  * en IndexedDB, conservando las claves `storageKey` y las rutas semilla.

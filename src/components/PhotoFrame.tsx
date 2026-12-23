@@ -219,6 +219,7 @@ export function PhotoFrame({
           className="group press-feedback block w-full text-left focus-visible:outline-1 focus-visible:outline-offset-4 focus-visible:outline-accent"
         >
           <div
+            data-photo-frame-box="true"
             className={`relative w-full overflow-hidden border border-ink/12 bg-surface-card p-2 transition-colors duration-200 group-hover:border-accent/42 ${
               usesSharedFrameHeight ? '' : 'aspect-[3/4]'
             }`}

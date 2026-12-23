@@ -583,6 +583,21 @@ export function BackupShareTab({
           <p className="border-t border-ink/10 pt-3 font-editorial text-[13.5px] leading-relaxed italic text-ink-muted">
             Las copias privadas <span className="not-italic text-ink-body">{BACKUP_FILE_EXTENSION}</span> permanecen cifradas localmente en tu dispositivo. Guarda la contraseña en un lugar seguro: no puede recuperarse si se olvida.
           </p>
+
+          <div
+            className="border border-accent/22 bg-surface-soft p-3 font-editorial text-[13.5px] leading-relaxed text-ink-body"
+            data-testid="iphone-migration-guide"
+          >
+            <p className="font-medium text-ink">Cambiar de iPhone sin subir fotos a internet</p>
+            <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-ink-muted">
+              <li>Activa «Incluir ubicaciones GPS guardadas» si deseas migrar también los mapas.</li>
+              <li>Descarga el archivo <span className="text-ink-body">{BACKUP_FILE_EXTENSION}</span> y pásalo al nuevo iPhone por AirDrop o la app Archivos.</li>
+              <li>Instala este álbum en el nuevo iPhone, abre <strong>Copias → Restaurar copia</strong> y verifica la restauración antes de borrar nada en el antiguo.</li>
+            </ol>
+            <p className="mt-1.5 text-[12.5px] italic text-ink-muted">
+              El retrato de bienvenida, el PIN y el tema se guardan solo en cada dispositivo. En iPhone, el almacenamiento de la app instalada en la pantalla de inicio puede estar separado del de Safari y la clonación normal del teléfono no garantiza transferir el álbum; usa siempre una copia <span className="not-italic text-ink-body">{BACKUP_FILE_EXTENSION}</span>.
+            </p>
+          </div>
         </form>
       )}
 

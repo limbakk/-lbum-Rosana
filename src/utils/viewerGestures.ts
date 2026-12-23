@@ -162,6 +162,60 @@ export function shouldRenderTurningPage(
   return true;
 }
 
+export interface DecodableImageLike {
+  decoding?: string;
+  src: string;
+  onload: HTMLImageElement['onload'];
+  onerror: HTMLImageElement['onerror'];
+  decode?: () => Promise<void>;
+}
+
+/**
+ * Decodifica una fotografía fuera de pantalla antes de promoverla al visor activo.
+ * Así, la miniatura lista se muestra al instante y a opacidad completa, y la copia
+ * de alta resolución solo la sustituye cuando ya está lista para pintarse sin parpadeos.
+ */
+export async function preloadAndDecodeImage(
+  url: string,
+  createImage: (() => DecodableImageLike) | null = typeof Image === 'function'
+    ? () => new Image()
+    : null,
+): Promise<boolean> {
+  if (!url) {
+    return false;
+  }
+  if (!createImage) {
+    return true;
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(ok);
+    };
+
+    const img = createImage();
+    img.decoding = 'sync';
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = url;
+
+    if (typeof img.decode === 'function') {
+      img.decode().then(
+        () => finish(true),
+        () => {
+          // Si decode() rechaza (p. ej. recurso inválido o abortado), no promovemos la URL.
+          finish(false);
+        },
+      );
+    }
+  });
+}
+
 /**
  * Inicia un gesto solo para punteros primarios.
  * Si un gesto anterior quedó colgado por una interrupción del sistema o del navegador,

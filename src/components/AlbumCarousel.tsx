@@ -19,6 +19,8 @@ import type {
   QuotationEntry,
 } from '../types/album';
 import {
+  computeAdjacentCenteredScrollLeft,
+  computeCarouselEdgePadding,
   computeQuotationSlotCount,
   deriveAlbumPeriodLabel,
   pickQuotationForSlot,
@@ -95,6 +97,10 @@ export function AlbumCarousel({
   const [canScrollPrev, setCanScrollPrev] = useState(false);
   const [canScrollNext, setCanScrollNext] = useState(false);
   const [hasOverflow, setHasOverflow] = useState(false);
+  const [edgePadding, setEdgePadding] = useState<{ start: number; end: number }>({
+    start: 20,
+    end: 20,
+  });
   const [isCompactView, setIsCompactView] = useState(false);
   const [isEditingAlbum, setIsEditingAlbum] = useState(false);
   const [shuffleRevisions, setShuffleRevisions] = useState<Record<number, number>>({});
@@ -250,23 +256,87 @@ export function AlbumCarousel({
     setCanScrollNext(el.scrollLeft < maxScroll - 8);
   }, []);
 
-  useEffect(() => {
-    if (!isCompactView) {
-      updateScrollState();
+  const updateLayoutMetrics = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) {
+      return;
     }
-    window.addEventListener('resize', updateScrollState);
-    return () => window.removeEventListener('resize', updateScrollState);
-  }, [updateScrollState, totalSlides, isCompactView]);
+    const items = el.querySelectorAll<HTMLElement>('[data-carousel-item="true"]');
+    const containerWidth = el.parentElement?.clientWidth || el.clientWidth;
+    const minPad = containerWidth >= 640 ? 32 : 20;
+    if (items.length > 0) {
+      const firstWidth = items[0].getBoundingClientRect().width;
+      const lastWidth = items[items.length - 1].getBoundingClientRect().width;
+      const nextPad = computeCarouselEdgePadding(
+        containerWidth,
+        firstWidth,
+        lastWidth,
+        minPad,
+      );
+      setEdgePadding((prev) =>
+        prev.start === nextPad.start && prev.end === nextPad.end ? prev : nextPad,
+      );
+    } else {
+      setEdgePadding((prev) =>
+        prev.start === minPad && prev.end === minPad
+          ? prev
+          : { start: minPad, end: minPad },
+      );
+    }
+    updateScrollState();
+  }, [updateScrollState]);
+
+  useEffect(() => {
+    if (isCompactView) {
+      return;
+    }
+    const el = scrollerRef.current;
+    const rafId = window.requestAnimationFrame(updateLayoutMetrics);
+    let observer: ResizeObserver | null = null;
+    const observeTarget = el?.parentElement ?? el;
+    if (observeTarget && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        updateLayoutMetrics();
+      });
+      observer.observe(observeTarget);
+    }
+    window.addEventListener('resize', updateLayoutMetrics);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener('resize', updateLayoutMetrics);
+    };
+  }, [updateLayoutMetrics, totalSlides, isCompactView]);
 
   const handleShift = (direction: 'prev' | 'next') => {
     const el = scrollerRef.current;
     if (!el) {
       return;
     }
-    const amount = Math.max(280, Math.round(el.clientWidth * 0.78));
-    el.scrollBy({
-      left: direction === 'next' ? amount : -amount,
-      behavior: 'smooth',
+    const scrollerRect = el.getBoundingClientRect();
+    const itemEls = Array.from(
+      el.querySelectorAll<HTMLElement>('[data-carousel-item="true"]'),
+    );
+    const metrics = itemEls.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        left: rect.left - scrollerRect.left + el.scrollLeft,
+        width: rect.width,
+      };
+    });
+    const targetScrollLeft = computeAdjacentCenteredScrollLeft(
+      el.scrollLeft,
+      el.clientWidth,
+      el.scrollWidth,
+      metrics,
+      direction,
+    );
+    const reduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollTo({
+      left: targetScrollLeft,
+      behavior: reduced ? 'instant' : 'smooth',
     });
   };
 
@@ -736,7 +806,11 @@ export function AlbumCarousel({
           <div
             ref={setRefs}
             onScroll={updateScrollState}
-            className="no-scrollbar carousel-momentum flex items-start gap-4 overflow-x-auto px-5 pb-3 sm:gap-6 sm:px-8"
+            className="no-scrollbar carousel-momentum flex snap-x snap-mandatory items-start gap-4 overflow-x-auto pb-3 sm:gap-6"
+            style={{
+              paddingLeft: `${edgePadding.start}px`,
+              paddingRight: `${edgePadding.end}px`,
+            }}
             role="region"
             aria-label={`Carrusel fotográfico de ${displayTitle}`}
             data-testid={`carousel-${album.id}`}
@@ -744,7 +818,8 @@ export function AlbumCarousel({
             {album.photos.map((photo, idx) => (
               <div
                 key={photo.id}
-                className="shrink-0"
+                className="shrink-0 snap-center"
+                data-carousel-item="true"
                 ref={(wrapper) => {
                   const btn =
                     wrapper?.querySelector<HTMLButtonElement>(
@@ -761,7 +836,7 @@ export function AlbumCarousel({
                   onOpenActions={() => onOpenPhotoActions(album.id, photo, idx)}
                   onToggleFavorite={() => onToggleFavorite(album.id, photo.id)}
                   onDimensionsDetected={() => {
-                    window.requestAnimationFrame(updateScrollState);
+                    window.requestAnimationFrame(updateLayoutMetrics);
                   }}
                   draggable={album.photos.length > 1}
                   isDragging={draggedIndex === idx}

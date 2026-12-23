@@ -79,24 +79,24 @@ export function IntroScreen({
       data-state={isClosing ? 'closing' : 'open'}
       onClick={isClosing ? undefined : onRequestClose}
       onAnimationEnd={handleAnimationEnd}
-      className={`fixed inset-0 z-50 flex min-h-svh w-full flex-col items-center justify-center overflow-y-auto bg-canvas archival-grain px-6 py-8 text-ink select-none ${
+      className={`fixed inset-0 z-50 flex min-h-svh w-full flex-col items-center justify-center overflow-y-auto bg-canvas archival-grain px-5 py-5 text-ink select-none ${
         isClosing
           ? 'pointer-events-none animate-intro-exit'
           : 'cursor-pointer animate-intro-enter'
       }`}
     >
       {/* Cabecera editorial superior */}
-      <div className="mb-6 flex w-full max-w-md shrink-0 flex-col items-center gap-2 animate-gentle-rise">
+      <div className="mb-3.5 flex w-full max-w-md shrink-0 flex-col items-center gap-2 text-center animate-gentle-rise">
         <span className="h-px w-14 bg-accent/45" aria-hidden="true" />
-        <p className="font-editorial text-[12.5px] tracking-[0.22em] text-ink-muted">
-          Álbum fotográfico privado
+        <p className="font-editorial text-[14.5px] sm:text-[15.5px] tracking-[0.06em] text-ink-muted [text-wrap:balance]">
+          Para Rosana, mi hermana más cercana.
         </p>
       </div>
 
-      {/* Centro: gran marco para retrato personal editable y dedicatoria literaria */}
-      <div className="flex w-full max-w-lg flex-col items-center gap-5">
+      {/* Centro: marco ampliado para retrato personal editable y dedicatoria literaria */}
+      <div className="flex w-full max-w-lg flex-col items-center gap-4">
         <div
-          className="relative w-full max-w-[276px] sm:max-w-[308px] md:max-w-[320px] animate-portrait-emerge"
+          className="relative w-full max-w-[292px] sm:max-w-[330px] md:max-w-[356px] animate-portrait-emerge"
           data-testid="intro-portrait-frame"
         >
           {/* Doble marco editorial con sutiles esquinas */}
@@ -118,7 +118,7 @@ export function IntroScreen({
               aria-hidden="true"
             />
 
-            <div className="relative aspect-[3/4] max-h-[46svh] w-full overflow-hidden border border-ink/12 bg-surface-well sm:max-h-[48svh]">
+            <div className="relative aspect-[3/4] max-h-[48svh] w-full overflow-hidden border border-ink/12 bg-surface-well sm:max-h-[54svh]">
               {!imgFailed ? (
                 <img
                   key={portraitSrc}
@@ -146,31 +146,33 @@ export function IntroScreen({
           </div>
         </div>
 
-        {/* Título editorial y dedicatoria literaria */}
+        {/* Dedicatoria central y frase final manuscrita */}
         <div
-          className="flex w-full flex-col items-center gap-2 text-center animate-gentle-rise"
+          className="flex w-full flex-col items-center text-center animate-gentle-rise"
           style={{ animationDelay: '90ms' }}
         >
-          <h1 className="font-editorial text-[clamp(2rem,5.8vw,2.75rem)] font-medium leading-[1.08] tracking-[0.02em] text-ink [text-wrap:balance]">
-            Rosana Díaz López
-          </h1>
-
           <div
-            className="relative flex w-full max-w-[330px] flex-col items-center px-3 py-2 sm:max-w-[440px] sm:px-5"
+            className="relative flex w-full max-w-[344px] flex-col items-center px-2 py-1 sm:max-w-[460px] sm:px-5"
             data-testid="intro-dedication"
             aria-label="Dedicatoria personal"
           >
             <span
-              className="mb-2.5 h-px w-16 bg-gradient-to-r from-transparent via-accent/55 to-transparent"
+              className="mb-2 h-px w-16 bg-gradient-to-r from-transparent via-accent/55 to-transparent"
               aria-hidden="true"
             />
-            <p className="font-handwritten text-[clamp(1.23rem,4.3vw,1.48rem)] leading-[1.5] text-ink-soft [text-wrap:balance]">
-              Para Rosana — que cada hora tranquila encuentre aquí su luz, y cada recuerdo conserve su ternura.
+            <p className="font-handwritten text-[clamp(1.6rem,5.4vw,2rem)] leading-[1.38] text-ink-soft [text-wrap:balance]">
+              Para los que estuvieron, para los que están y para los que estarán.
             </p>
             <span
-              className="mt-2.5 h-px w-16 bg-gradient-to-r from-transparent via-accent/45 to-transparent"
+              className="my-2 h-px w-12 bg-gradient-to-r from-transparent via-accent/40 to-transparent"
               aria-hidden="true"
             />
+            <p
+              data-testid="intro-bottom-dedication"
+              className="font-handwritten text-[clamp(1.45rem,4.9vw,1.8rem)] leading-[1.32] text-accent-bright [text-wrap:balance]"
+            >
+              ¡Te quiero Rosanita de mi corazón!
+            </p>
           </div>
         </div>
       </div>

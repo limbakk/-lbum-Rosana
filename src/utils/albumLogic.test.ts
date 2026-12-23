@@ -516,17 +516,23 @@ test('resolveLastViewedPhotoIndex and computeScrollLeftToRevealItem restore the 
   assert.equal(revealedWide, 780);
 });
 
-test('viewer uses directional 3D page-turn animations and UI removes chapter headings, Roman numerals, and manual season/year inputs', () => {
+test('viewer displays photos instantly with zero transition animations and UI removes chapter headings, Roman numerals, and manual season/year inputs', () => {
   const viewerSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/PhotoViewer.tsx'),
     'utf8',
   );
   assert.equal(viewerSrc.includes('animate-viewer-media'), false);
+  assert.equal(viewerSrc.includes('animate-viewer-page-out-next'), false);
+  assert.equal(viewerSrc.includes('animate-viewer-page-in-prev'), false);
+  assert.equal(viewerSrc.includes('animate-viewer-slide-next'), false);
+  assert.equal(viewerSrc.includes('animate-viewer-slide-prev'), false);
+  assert.equal(viewerSrc.includes('animate-viewer-backdrop'), false);
+  assert.equal(viewerSrc.includes('slide-next'), false);
+  assert.equal(viewerSrc.includes('slide-prev'), false);
   assert.match(viewerSrc, /viewer-page-stage/);
-  assert.match(viewerSrc, /animate-viewer-page-out-next/);
-  assert.match(viewerSrc, /animate-viewer-page-in-prev/);
-  assert.match(viewerSrc, /page-turn-next/);
-  assert.match(viewerSrc, /page-turn-prev/);
+  assert.match(viewerSrc, /data-transition="none"/);
+  assert.match(viewerSrc, /decoding="sync"/);
+  assert.match(viewerSrc, /preloadAndDecodeImage/);
 
   const carouselSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/AlbumCarousel.tsx'),
@@ -596,7 +602,7 @@ test('viewer uses directional 3D page-turn animations and UI removes chapter hea
   assert.equal(viewerSrc.includes('computeFocalZoomPan'), false);
   assert.equal(viewerSrc.includes('clampPanOffset'), false);
   assert.equal(viewerSrc.includes('dragOffset'), false);
-  assert.match(viewerSrc, /onAnimationEnd/);
+  assert.equal((viewerSrc.match(/<img\b/g) ?? []).length, 1);
   assert.match(viewerSrc, /visibilitychange/);
   assert.match(viewerSrc, /window\.addEventListener\('blur'/);
 

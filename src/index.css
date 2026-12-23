@@ -207,7 +207,7 @@
   --color-qr-bg: var(--theme-qr-bg);
 
   --font-serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
-  --font-hand: "EB Garamond", "Cormorant Garamond", Georgia, serif;
+  --font-hand: "Voluta Script", "WindSong", "Cormorant Garamond", Georgia, serif;
 }
 
 @layer base {
@@ -231,6 +231,8 @@
 
   :root {
     --card-frame-h: min(calc(82vw * 4 / 3), 437.33px);
+    --safe-area-top: env(safe-area-inset-top, 0px);
+    --safe-area-bottom: env(safe-area-inset-bottom, 0px);
   }
 
   @media (min-width: 640px) {
@@ -259,9 +261,9 @@
 
 .font-handwritten {
   font-family: var(--font-hand);
-  font-style: italic;
+  font-style: normal;
   font-weight: 500;
-  letter-spacing: 0.005em;
+  letter-spacing: 0.01em;
 }
 
 .tabular-lining {
@@ -282,6 +284,7 @@
 .carousel-momentum {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  overflow-anchor: none;
   touch-action: pan-x pan-y;
 }
 
@@ -372,58 +375,6 @@
   }
 }
 
-@keyframes viewer-page-turn-out-next {
-  0% {
-    transform: perspective(1400px) rotateY(0deg);
-    opacity: 1;
-  }
-  100% {
-    transform: perspective(1400px) rotateY(-42deg);
-    opacity: 0;
-  }
-}
-
-@keyframes viewer-page-turn-in-prev {
-  0% {
-    transform: perspective(1400px) rotateY(-42deg);
-    opacity: 0.35;
-  }
-  100% {
-    transform: perspective(1400px) rotateY(0deg);
-    opacity: 1;
-  }
-}
-
-@keyframes viewer-page-under-reveal {
-  0% {
-    opacity: 0.84;
-  }
-  100% {
-    opacity: 1;
-  }
-}
-
-@keyframes viewer-page-shadow-sweep {
-  0% {
-    opacity: 0.45;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes viewer-page-shadow-cast {
-  0% {
-    opacity: 0;
-  }
-  45% {
-    opacity: 0.42;
-  }
-  100% {
-    opacity: 0.52;
-  }
-}
-
 @keyframes quote-fade {
   0% {
     opacity: 0;
@@ -489,38 +440,6 @@
   isolation: isolate;
 }
 
-.viewer-page-underlay {
-  isolation: isolate;
-  transform: none;
-  will-change: opacity;
-}
-
-.animate-viewer-page-out-next {
-  transform-origin: left center;
-  backface-visibility: hidden;
-  will-change: transform, opacity;
-  animation: viewer-page-turn-out-next 330ms cubic-bezier(0.28, 0.12, 0.22, 1) forwards;
-}
-
-.animate-viewer-page-in-prev {
-  transform-origin: left center;
-  backface-visibility: hidden;
-  will-change: transform, opacity;
-  animation: viewer-page-turn-in-prev 330ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.animate-viewer-page-under-reveal {
-  animation: viewer-page-under-reveal 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.animate-viewer-shadow-sweep {
-  animation: viewer-page-shadow-sweep 330ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-.animate-viewer-shadow-cast {
-  animation: viewer-page-shadow-cast 330ms cubic-bezier(0.28, 0.12, 0.22, 1) forwards;
-}
-
 .animate-quote-fade {
   animation: quote-fade 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -555,11 +474,6 @@
   .animate-portrait-emerge,
   .animate-album-reveal,
   .animate-viewer-backdrop,
-  .animate-viewer-page-out-next,
-  .animate-viewer-page-in-prev,
-  .animate-viewer-page-under-reveal,
-  .animate-viewer-shadow-sweep,
-  .animate-viewer-shadow-cast,
   .animate-quote-fade,
   .animate-toast-in,
   .animate-sheet-in {

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  computeAdjacentCenteredScrollLeft,
+  computeCarouselEdgePadding,
   computeScrollLeftToCenterItem,
   computeScrollLeftToRevealItem,
   getNextViewerIndex,
@@ -16,6 +18,7 @@ import {
   VIEWER_TAP_SLOP_PX,
   getViewerAssetKey,
   isMatchingGhostClick,
+  preloadAndDecodeImage,
   resolveNextPointerStart,
   resolveViewerDisplaySrc,
   resolveViewerPointerAction,
@@ -194,12 +197,13 @@ describe('viewerGestures', () => {
     // Escape closing preserved
     assert.match(viewerSrc, /event\.key === 'Escape'/);
 
-    // mediaFailed sits inside the stable active stage with onAnimationEnd for prev recovery
+    // mediaFailed sits inside the single opaque active stage with zero stale turning timers
     const activeBlockStart = viewerSrc.indexOf('data-testid="viewer-active-layer"');
     const mediaFailedIdx = viewerSrc.indexOf('{!mediaFailed ? (', activeBlockStart);
-    const animEndIdx = viewerSrc.indexOf('onAnimationEnd={(e) => {', activeBlockStart);
-    assert.ok(activeBlockStart > 0 && animEndIdx > activeBlockStart && mediaFailedIdx > animEndIdx);
-    assert.match(viewerSrc, /PAGE_TURN_SAFETY_MS = 380/);
+    assert.ok(activeBlockStart > 0 && mediaFailedIdx > activeBlockStart);
+    assert.equal(viewerSrc.includes('PAGE_TURN_SAFETY_MS'), false);
+    assert.equal(viewerSrc.includes('viewer-underlay-prev'), false);
+    assert.equal(viewerSrc.includes('viewer-overlay-next'), false);
   });
 
   it('preserves prev/next wrapping and last-viewed-photo restoration math', () => {
@@ -239,8 +243,8 @@ describe('viewerGestures', () => {
     assert.equal(resolvedCurrent, 3);
     assert.equal(mixed[getNextViewerIndex(resolvedCurrent, mixed.length, 'prev')].id, 'p-2');
 
-    // Outgoing prev underlay and incoming active layer use flattened isolated stacking contexts
-    // (no translateZ Z-buffer race) and stable keys so ending a turn never remounts the image.
+    // Single opaque active image layer eliminates double-exposure, ghosting, and stacked
+    // layers under rapid repeated swipes (strictly zero opacity animations on photo slides).
     const viewerSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/PhotoViewer.tsx'),
       'utf8',
@@ -252,12 +256,30 @@ describe('viewerGestures', () => {
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
 
-    assert.match(viewerSrc, /viewer-page-underlay/);
+    assert.equal(viewerSrc.includes('viewer-page-underlay'), false);
+    assert.equal(viewerSrc.includes('viewer-shadow-sweep'), false);
+    assert.equal(viewerSrc.includes('viewer-shadow-cast'), false);
+    assert.equal(viewerSrc.includes('turningPage'), false);
+    assert.equal(viewerSrc.includes('animate-viewer-slide-next'), false);
+    assert.equal(viewerSrc.includes('animate-viewer-slide-prev'), false);
+    assert.equal(viewerSrc.includes('animate-viewer-backdrop'), false);
+    assert.equal(viewerSrc.includes(':${turnToken}'), false);
+    assert.equal(viewerSrc.includes('turnToken >'), false);
     assert.match(viewerSrc, /viewer-layer-isolated/);
     assert.match(viewerSrc, /data-photo-index=\{currentIndex\}/);
-    assert.match(viewerSrc, /shouldRenderTurningPage\(turningPage, photo\)/);
-    assert.equal(viewerSrc.includes('key={turningPage ? `active-'), false);
-    assert.match(cssSrc, /\.viewer-page-underlay[\s\S]*isolation:\s*isolate;[\s\S]*transform:\s*none;/);
+    assert.match(viewerSrc, /data-transition="none"/);
+    assert.match(viewerSrc, /key=\{photoAssetKey\}/);
+    assert.match(viewerSrc, /decoding="sync"/);
+    assert.equal((viewerSrc.match(/<img\b/g) ?? []).length, 1);
+
+    // Zero photo-slide keyframes or animation classes remain in index.css
+    // while shared animate-viewer-backdrop stays intact for unrelated sheets.
+    assert.equal(cssSrc.includes('viewer-slide-in-next'), false);
+    assert.equal(cssSrc.includes('viewer-slide-in-prev'), false);
+    assert.equal(cssSrc.includes('.animate-viewer-slide-next'), false);
+    assert.equal(cssSrc.includes('.animate-viewer-slide-prev'), false);
+    assert.match(cssSrc, /\.animate-viewer-backdrop/);
+
     assert.match(cssSrc, /\.viewer-layer-isolated[\s\S]*isolation:\s*isolate;/);
     assert.equal(cssSrc.includes('translate3d(0, 0, -2px)'), false);
     assert.equal(cssSrc.includes('translate3d(0, 0, 2px)'), false);
@@ -267,6 +289,49 @@ describe('viewerGestures', () => {
       appSrc,
       /handleNavigateViewer[\s\S]*resolveLastViewedPhotoIndex\(\s*activeViewerPhotos,\s*prev\.lastViewedPhotoId,\s*prev\.photoIndex/,
     );
+
+    // Rapid repeated swipe sequence always lands on the exact latest photo with no wrap drift
+    // 0 -> 1 -> 2 -> 3 -> 2 -> 3 -> 0 -> 3 -> 2 (net +5 - 3 = +2 mod 4 = 2 -> p-2)
+    let rapidIdx = 0;
+    for (const dir of ['next', 'next', 'next', 'prev', 'next', 'next', 'prev', 'prev'] as const) {
+      rapidIdx = getNextViewerIndex(rapidIdx, mixed.length, dir);
+    }
+    assert.equal(mixed[rapidIdx].id, 'p-2');
+  });
+
+  it('decodes full-resolution photo URLs silently offscreen before promotion', async () => {
+    assert.equal(await preloadAndDecodeImage(''), false);
+
+    const decodedOk = await preloadAndDecodeImage('blob:full-ok', () => ({
+      src: '',
+      onload: null,
+      onerror: null,
+      decode: () => Promise.resolve(),
+    }));
+    assert.equal(decodedOk, true);
+
+    const decodeRejected = await preloadAndDecodeImage('blob:full-corrupt', () => ({
+      src: '',
+      onload: null,
+      onerror: null,
+      decode: () => Promise.reject(new Error('decode failed')),
+    }));
+    assert.equal(decodeRejected, false);
+
+    const onloadFallback = await preloadAndDecodeImage('blob:full-legacy', () => {
+      const img = {
+        src: '',
+        onload: null as HTMLImageElement['onload'],
+        onerror: null as HTMLImageElement['onerror'],
+      };
+      queueMicrotask(() => {
+        if (img.onload) {
+          (img.onload as (ev: Event) => unknown)({} as Event);
+        }
+      });
+      return img;
+    });
+    assert.equal(onloadFallback, true);
   });
 
   it('keys resolved URLs by asset identity and blocks duplicate turning layers', () => {
@@ -427,7 +492,8 @@ describe('viewerGestures', () => {
       'utf8',
     );
     assert.match(appSrc, /computeScrollLeftToCenterItem\(/);
-    assert.match(appSrc, /behavior:\s*reduced \? 'instant' : 'smooth'/);
+    assert.match(appSrc, /applyInstantHorizontalScroll\(/);
+    assert.equal(appSrc.includes("scroller.scrollTo({\n            left: targetScrollLeft,\n            behavior: reduced ? 'instant' : 'smooth'"), false);
 
     // Video branch renders top back bar + flex-1 video frame + non-fixed bottom controls dock
     const videoStart = viewerSrc.indexOf('{isCurrentVideo ? (');
@@ -448,5 +514,104 @@ describe('viewerGestures', () => {
     assert.equal(photoBranch.includes('video-viewer-back-btn'), false);
     assert.equal(photoBranch.includes('viewer-video-topbar'), false);
     assert.match(viewerSrc, /closest\('\[data-testid="viewer-video-topbar"\]'\)/);
+  });
+
+  it('computes dynamic edge padding and mixed-ratio adjacent center stepping for snap carousels', () => {
+    // 390px viewport with 320px portrait first and last cards centers both at 35px edge padding
+    assert.deepEqual(computeCarouselEdgePadding(390, 320, 320, 20), { start: 35, end: 35 });
+    // Wide landscape edge card keeps minimum edge padding rather than negative space
+    assert.deepEqual(computeCarouselEdgePadding(390, 744, 426, 20), { start: 20, end: 20 });
+    // Zero/unmeasured viewport falls back safely to min padding
+    assert.deepEqual(computeCarouselEdgePadding(0, 320, 320, 20), { start: 20, end: 20 });
+    // Different first/last widths compute independent symmetric offsets
+    assert.deepEqual(computeCarouselEdgePadding(1000, 320, 464, 32), { start: 340, end: 268 });
+
+    // Mixed portrait (320), landscape (744), square (426), portrait (320) items with 16px gaps
+    const mixedItems = [
+      { left: 35, width: 320 },   // center 195
+      { left: 371, width: 744 },  // center 743
+      { left: 1131, width: 426 }, // center 1344
+      { left: 1573, width: 320 }, // center 1733
+    ];
+    const vp = 390;
+    const totalW = 1928; // maxScroll = 1538
+
+    // Step forward from portrait #0 (center 195) to landscape #1 (center 743 -> scrollLeft 548)
+    assert.equal(computeAdjacentCenteredScrollLeft(0, vp, totalW, mixedItems, 'next'), 548);
+    // Step forward from landscape #1 to square #2 (center 1344 -> scrollLeft 1149)
+    assert.equal(computeAdjacentCenteredScrollLeft(548, vp, totalW, mixedItems, 'next'), 1149);
+    // Step forward from square #2 to last portrait #3 (center 1733 -> clamped 1538)
+    assert.equal(computeAdjacentCenteredScrollLeft(1149, vp, totalW, mixedItems, 'next'), 1538);
+    // Step forward past end clamps cleanly at maxScroll
+    assert.equal(computeAdjacentCenteredScrollLeft(1538, vp, totalW, mixedItems, 'next'), 1538);
+    // Step backward from square #2 to landscape #1 (scrollLeft 548)
+    assert.equal(computeAdjacentCenteredScrollLeft(1149, vp, totalW, mixedItems, 'prev'), 548);
+    // Step backward from landscape #1 to portrait #0 (scrollLeft 0)
+    assert.equal(computeAdjacentCenteredScrollLeft(548, vp, totalW, mixedItems, 'prev'), 0);
+    // Empty item list is a safe no-op
+    assert.equal(computeAdjacentCenteredScrollLeft(120, vp, totalW, [], 'next'), 120);
+
+    const albumSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AlbumCarousel.tsx'),
+      'utf8',
+    );
+    const favSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/FavoritesView.tsx'),
+      'utf8',
+    );
+    const quoteSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/QuotationSlot.tsx'),
+      'utf8',
+    );
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+    assert.match(albumSrc, /snap-x snap-mandatory/);
+    assert.match(albumSrc, /snap-center/);
+    assert.match(albumSrc, /computeCarouselEdgePadding/);
+    assert.match(albumSrc, /computeAdjacentCenteredScrollLeft/);
+    assert.match(albumSrc, /data-carousel-item="true"/);
+
+    assert.match(favSrc, /snap-x snap-mandatory/);
+    assert.match(favSrc, /snap-center/);
+    assert.match(favSrc, /computeCarouselEdgePadding/);
+    assert.match(favSrc, /computeAdjacentCenteredScrollLeft/);
+
+    assert.match(quoteSrc, /snap-center/);
+    assert.match(quoteSrc, /data-carousel-item="true"/);
+
+    assert.match(appSrc, /closest<HTMLElement>\('\[data-carousel-item="true"\]'\)/);
+  });
+
+  it('locks scroll position cleanly without re-locking during viewer navigation and precaches ambient WAV tracks', () => {
+    const viewerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/PhotoViewer.tsx'),
+      'utf8',
+    );
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+    const viteSrc = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+
+    // Scroll lock is isolated to [isOpen] and pins body at -savedScrollY with instant restore
+    assert.match(viewerSrc, /const savedScrollY = window\.scrollY;/);
+    assert.match(viewerSrc, /bodyEl\.style\.position = 'fixed';/);
+    assert.match(viewerSrc, /bodyEl\.style\.top = `-\$\{savedScrollY\}px`;/);
+    assert.match(viewerSrc, /useLayoutEffect\(\(\) => \{/);
+    assert.match(viewerSrc, /applyInstantVerticalScroll\(savedScrollY\);/);
+    // Ensure the scroll-lock effect closes with [isOpen] only (never re-runs on isCurrentVideo)
+    const lockIdx = viewerSrc.indexOf('const savedScrollY = window.scrollY;');
+    const lockSlice = viewerSrc.slice(lockIdx, lockIdx + 1600);
+    assert.match(lockSlice, /\}, \[isOpen\]\);/);
+
+    // App cancels pending restoration frames on open/unmount/user interrupt
+    assert.match(appSrc, /const cancelPendingRestore = useCallback/);
+    assert.match(appSrc, /window\.addEventListener\('touchstart', onUserInterrupt/);
+    assert.match(appSrc, /window\.addEventListener\('wheel', onUserInterrupt/);
+    assert.match(appSrc, /Math\.abs\(window\.scrollY - restore\.windowScrollY\) > 1/);
+
+    // Carousels opt out of browser scroll anchoring
+    assert.match(cssSrc, /\.carousel-momentum\s*\{[\s\S]*overflow-anchor:\s*none;/);
+
+    // Workbox precache includes local WAV ambient tracks
+    assert.match(viteSrc, /globPatterns:\s*\['\*\*\/\*\.\{[^']*wav[^']*\}'\]/);
   });
 });

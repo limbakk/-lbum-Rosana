@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, Heart } from 'lucide-react';
-import type { FavoritePhotoEntry } from '../utils/albumLogic';
+import {
+  computeAdjacentCenteredScrollLeft,
+  computeCarouselEdgePadding,
+  type FavoritePhotoEntry,
+} from '../utils/albumLogic';
 import { PhotoFrame } from './PhotoFrame';
 
 interface FavoritesViewProps {
@@ -32,6 +36,10 @@ export function FavoritesView({
   const [canScrollPrev, setCanScrollPrev] = useState(false);
   const [canScrollNext, setCanScrollNext] = useState(false);
   const [hasOverflow, setHasOverflow] = useState(false);
+  const [edgePadding, setEdgePadding] = useState<{ start: number; end: number }>({
+    start: 20,
+    end: 20,
+  });
 
   const setRefs = useCallback(
     (el: HTMLDivElement | null) => {
@@ -61,21 +69,84 @@ export function FavoritesView({
     setCanScrollNext(el.scrollLeft < maxScroll - 8);
   }, []);
 
-  useEffect(() => {
+  const updateLayoutMetrics = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) {
+      return;
+    }
+    const items = el.querySelectorAll<HTMLElement>('[data-carousel-item="true"]');
+    const containerWidth = el.parentElement?.clientWidth || el.clientWidth;
+    const minPad = containerWidth >= 640 ? 32 : 20;
+    if (items.length > 0) {
+      const firstWidth = items[0].getBoundingClientRect().width;
+      const lastWidth = items[items.length - 1].getBoundingClientRect().width;
+      const nextPad = computeCarouselEdgePadding(
+        containerWidth,
+        firstWidth,
+        lastWidth,
+        minPad,
+      );
+      setEdgePadding((prev) =>
+        prev.start === nextPad.start && prev.end === nextPad.end ? prev : nextPad,
+      );
+    } else {
+      setEdgePadding((prev) =>
+        prev.start === minPad && prev.end === minPad
+          ? prev
+          : { start: minPad, end: minPad },
+      );
+    }
     updateScrollState();
-    window.addEventListener('resize', updateScrollState);
-    return () => window.removeEventListener('resize', updateScrollState);
-  }, [updateScrollState, entries.length]);
+  }, [updateScrollState]);
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    const rafId = window.requestAnimationFrame(updateLayoutMetrics);
+    let observer: ResizeObserver | null = null;
+    const observeTarget = el?.parentElement ?? el;
+    if (observeTarget && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        updateLayoutMetrics();
+      });
+      observer.observe(observeTarget);
+    }
+    window.addEventListener('resize', updateLayoutMetrics);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      window.removeEventListener('resize', updateLayoutMetrics);
+    };
+  }, [updateLayoutMetrics, entries.length]);
 
   const handleShift = (direction: 'prev' | 'next') => {
     const el = scrollerRef.current;
     if (!el) {
       return;
     }
-    const amount = Math.max(280, Math.round(el.clientWidth * 0.78));
-    el.scrollBy({
-      left: direction === 'next' ? amount : -amount,
-      behavior: 'smooth',
+    const scrollerRect = el.getBoundingClientRect();
+    const itemEls = Array.from(
+      el.querySelectorAll<HTMLElement>('[data-carousel-item="true"]'),
+    );
+    const metrics = itemEls.map((node) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        left: rect.left - scrollerRect.left + el.scrollLeft,
+        width: rect.width,
+      };
+    });
+    const targetScrollLeft = computeAdjacentCenteredScrollLeft(
+      el.scrollLeft,
+      el.clientWidth,
+      el.scrollWidth,
+      metrics,
+      direction,
+    );
+    const reduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollTo({
+      left: targetScrollLeft,
+      behavior: reduced ? 'instant' : 'smooth',
     });
   };
 
@@ -139,7 +210,7 @@ export function FavoritesView({
       {entries.length === 0 ? (
         <div className="mx-5 flex min-h-[300px] flex-col items-center justify-center border border-accent/22 bg-surface-soft px-6 py-12 text-center sm:mx-8">
           <Heart className="mb-4 h-7 w-7 stroke-[1.2] text-accent/65" aria-hidden="true" />
-          <p className="font-handwritten max-w-md text-[22px] sm:text-[23.5px] leading-[1.5] text-ink-soft [text-wrap:balance]">
+          <p className="font-handwritten max-w-md text-[27px] sm:text-[30px] leading-[1.42] text-ink-soft [text-wrap:balance]">
             Toca el pequeño corazón bajo cualquier fotografía para reunir aquí tus recuerdos más queridos.
           </p>
           <p className="mt-3 font-editorial text-[14px] italic text-ink-muted">
@@ -151,7 +222,11 @@ export function FavoritesView({
           <div
             ref={setRefs}
             onScroll={updateScrollState}
-            className="no-scrollbar carousel-momentum flex items-start gap-4 overflow-x-auto px-5 pb-3 sm:gap-6 sm:px-8"
+            className="no-scrollbar carousel-momentum flex snap-x snap-mandatory items-start gap-4 overflow-x-auto pb-3 sm:gap-6"
+            style={{
+              paddingLeft: `${edgePadding.start}px`,
+              paddingRight: `${edgePadding.end}px`,
+            }}
             role="region"
             aria-label="Carrusel horizontal de fotografías favoritas"
             data-testid="favorites-carousel"
@@ -159,7 +234,8 @@ export function FavoritesView({
             {entries.map((entry, idx) => (
               <div
                 key={`${entry.albumId}:${entry.photo.id}`}
-                className="shrink-0"
+                className="shrink-0 snap-center"
+                data-carousel-item="true"
                 ref={(wrapper) => {
                   const btn =
                     wrapper?.querySelector<HTMLButtonElement>(
@@ -187,6 +263,9 @@ export function FavoritesView({
                   onToggleFavorite={() =>
                     onToggleFavorite(entry.albumId, entry.photo.id)
                   }
+                  onDimensionsDetected={() => {
+                    window.requestAnimationFrame(updateLayoutMetrics);
+                  }}
                 />
               </div>
             ))}
