@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   extractExifCaptureTimestamp,
   extractExifGpsCoordinatesFromBuffer,
+  extractExifMetadataFromFile,
   parseExifCaptureTimestampFromBuffer,
   parseExifDateString,
   parseExifMetadataFromBuffer,
+  parseHeifExifMetadataFromBuffer,
 } from './exifDate';
 
 /**
@@ -327,4 +329,179 @@ test('parseExifCaptureTimestampFromBuffer and extractExifCaptureTimestamp stay s
   assert.ok(extracted !== null);
   assert.equal(new Date(extracted!).getFullYear(), 2026);
   assert.equal(new Date(extracted!).getMonth(), 6);
+});
+
+function buildIsobmffBox(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length, false);
+  for (let i = 0; i < 4; i++) {
+    out[4 + i] = type.charCodeAt(i);
+  }
+  out.set(payload, 8);
+  return out;
+}
+
+function buildIsobmffFullBox(
+  type: string,
+  version: number,
+  flags: number,
+  payload: Uint8Array,
+): Uint8Array {
+  const full = new Uint8Array(4 + payload.length);
+  full[0] = version;
+  full[1] = (flags >> 16) & 0xff;
+  full[2] = (flags >> 8) & 0xff;
+  full[3] = flags & 0xff;
+  full.set(payload, 4);
+  return buildIsobmffBox(type, full);
+}
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = chunks.reduce((sum, c) => sum + c.length, 0);
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return out;
+}
+
+function buildSyntheticHeicWithExif(options: {
+  jpegOptions: Parameters<typeof buildSyntheticExifJpeg>[0];
+  orientation?: number;
+  constructionMethod?: 0 | 1;
+  paddingBeforeExifBytes?: number;
+  majorBrand?: string;
+}): Uint8Array<ArrayBuffer> {
+  const method = options.constructionMethod ?? 0;
+  const brand = options.majorBrand ?? 'heic';
+  const paddingBytes = options.paddingBeforeExifBytes ?? 0;
+
+  // Reuse TIFF payload from buildSyntheticExifJpeg (starts at byte 12).
+  const jpegBytes = new Uint8Array(buildSyntheticExifJpeg(options.jpegOptions));
+  const segLen = (jpegBytes[4] << 8) | jpegBytes[5];
+  const tiffLen = segLen - 8;
+  const tiffBytes = jpegBytes.slice(12, 12 + tiffLen);
+
+  // Build HEIF Exif item payload: 4-byte offset (0) + TIFF header bytes
+  const exifItem = new Uint8Array(4 + tiffBytes.length);
+  exifItem.set(tiffBytes, 4);
+
+  // ftyp box
+  const ftypPayload = new Uint8Array(12);
+  for (let i = 0; i < 4; i++) ftypPayload[i] = brand.charCodeAt(i);
+  ftypPayload.set([0x6d, 0x69, 0x66, 0x31], 8); // compatible: mif1
+  const ftyp = buildIsobmffBox('ftyp', ftypPayload);
+
+  // infe v2 for Exif item (item_ID = 2)
+  const infePayload = new Uint8Array(8);
+  const infeView = new DataView(infePayload.buffer);
+  infeView.setUint16(0, 2, false);
+  infeView.setUint16(2, 0, false);
+  infePayload.set([0x45, 0x78, 0x69, 0x66], 4); // "Exif"
+  const infe = buildIsobmffFullBox('infe', 2, 0, infePayload);
+
+  // iinf v0
+  const iinfPayload = new Uint8Array(2 + infe.length);
+  new DataView(iinfPayload.buffer).setUint16(0, 1, false);
+  iinfPayload.set(infe, 2);
+  const iinf = buildIsobmffFullBox('iinf', 0, 0, iinfPayload);
+
+  const buildIloc = (extentOffset: number) => {
+    // iloc version 1: offset_size=4, length_size=4, base_offset_size=0, index_size=0
+    const payload = new Uint8Array(2 + 2 + 2 + 2 + 2 + 2 + 4 + 4);
+    const v = new DataView(payload.buffer);
+    payload[0] = 0x44; // offset_size=4, length_size=4
+    payload[1] = 0x00; // base_offset_size=0, index_size=0
+    v.setUint16(2, 1, false); // item_count = 1
+    v.setUint16(4, 2, false); // item_ID = 2
+    v.setUint16(6, method, false); // construction_method
+    v.setUint16(8, 0, false); // data_reference_index
+    v.setUint16(10, 1, false); // extent_count = 1
+    v.setUint32(12, extentOffset, false);
+    v.setUint32(16, exifItem.length, false);
+    return buildIsobmffFullBox('iloc', 1, 0, payload);
+  };
+
+  if (method === 1) {
+    const idat = buildIsobmffBox('idat', exifItem);
+    const iloc = buildIloc(0);
+    const meta = buildIsobmffFullBox('meta', 0, 0, concatBytes([iinf, iloc, idat]));
+    return concatBytes([ftyp, meta]);
+  }
+
+  // First build placeholder iloc to compute exact file offset for mdat payload.
+  const placeholderIloc = buildIloc(0);
+  const metaHeaderPlusChildren = 8 + 4 + iinf.length + placeholderIloc.length;
+  const exifFileOffset = ftyp.length + metaHeaderPlusChildren + 8 + paddingBytes;
+  const iloc = buildIloc(exifFileOffset);
+  const meta = buildIsobmffFullBox('meta', 0, 0, concatBytes([iinf, iloc]));
+  const padding = new Uint8Array(paddingBytes);
+  const mdat = buildIsobmffBox('mdat', concatBytes([padding, exifItem]));
+  return concatBytes([ftyp, meta, mdat]);
+}
+
+test('parseHeifExifMetadataFromBuffer and extractExifMetadataFromFile read HEIC date and GPS past 256 KB', async () => {
+  const heicPast256k = buildSyntheticHeicWithExif({
+    constructionMethod: 0,
+    paddingBeforeExifBytes: 300 * 1024,
+    majorBrand: 'heic',
+    jpegOptions: {
+      littleEndian: true,
+      dateTimeOriginal: '2025:09:14 11:25:00',
+      gps: {
+        latRef: 'N',
+        latDms: [37, 23, 20.76],
+        lngRef: 'W',
+        lngDms: [5, 59, 4.2],
+      },
+    },
+  });
+
+  const fromBuf = parseHeifExifMetadataFromBuffer(heicPast256k.buffer);
+  assert.ok(fromBuf.capturedAt !== null);
+  assert.equal(new Date(fromBuf.capturedAt!).getFullYear(), 2025);
+  assert.equal(new Date(fromBuf.capturedAt!).getMonth(), 8);
+  assert.equal(new Date(fromBuf.capturedAt!).getDate(), 14);
+  assert.ok(fromBuf.gpsCoords !== null);
+  assert.ok(Math.abs(fromBuf.gpsCoords!.latitude - 37.3891) < 0.001);
+  assert.ok(Math.abs(fromBuf.gpsCoords!.longitude - -5.9845) < 0.001);
+
+  const heicBlob = new Blob([heicPast256k], { type: '' });
+  const fromBlob = await extractExifMetadataFromFile(heicBlob);
+  assert.ok(fromBlob.capturedAt !== null);
+  assert.ok(fromBlob.gpsCoords !== null);
+  assert.ok(Math.abs(fromBlob.gpsCoords!.latitude - 37.3891) < 0.001);
+  assert.ok(Math.abs(fromBlob.gpsCoords!.longitude - -5.9845) < 0.001);
+});
+
+test('extractExifMetadataFromFile reads HEIF idat Exif items and stays safe on malformed HEIC', async () => {
+  const heifIdat = buildSyntheticHeicWithExif({
+    constructionMethod: 1,
+    majorBrand: 'mif1',
+    jpegOptions: {
+      littleEndian: false,
+      dateTimeOriginal: '2024:03:02 16:40:00',
+      gps: {
+        latRef: 'S',
+        latDms: [33, 52, 7.68],
+        lngRef: 'E',
+        lngDms: [151, 12, 33.48],
+      },
+    },
+  });
+  const meta = await extractExifMetadataFromFile(new Blob([heifIdat], { type: 'image/heif' }));
+  assert.ok(meta.capturedAt !== null);
+  assert.equal(new Date(meta.capturedAt!).getFullYear(), 2024);
+  assert.ok(meta.gpsCoords !== null);
+  assert.ok(Math.abs(meta.gpsCoords!.latitude - -33.8688) < 0.001);
+  assert.ok(Math.abs(meta.gpsCoords!.longitude - 151.2093) < 0.001);
+
+  // Malformed short HEIC header must never throw
+  const badHeic = new Uint8Array([0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0]);
+  const badMeta = await extractExifMetadataFromFile(new Blob([badHeic], { type: 'image/heic' }));
+  assert.equal(badMeta.capturedAt, null);
+  assert.equal(badMeta.gpsCoords, null);
 });

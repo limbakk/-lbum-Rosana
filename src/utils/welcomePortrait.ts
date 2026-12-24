@@ -1,4 +1,6 @@
 import { albumRepository } from '../storage/albumRepository';
+import { prepareImageForImport } from '../storage/thumbnailGenerator';
+import { classifyStorageError } from './albumLogic';
 
 export const WELCOME_PORTRAIT_PREF_KEY = 'welcome_portrait_v1';
 export const WELCOME_PORTRAIT_MAX_BYTES = 15 * 1024 * 1024; // 15 MB límite local de seguridad
@@ -27,12 +29,13 @@ export function validateWelcomeImageFile(file: {
   const mime = (file.type ?? '').toLowerCase();
   const name = file.name ?? '';
   const looksLikeImage =
-    mime.startsWith('image/') || SUPPORTED_IMAGE_EXTENSIONS.test(name);
+    mime.startsWith('image/') ||
+    ((!mime || mime === 'application/octet-stream') && SUPPORTED_IMAGE_EXTENSIONS.test(name));
 
   if (!looksLikeImage) {
     return {
       ok: false,
-      error: 'Selecciona un archivo de imagen válido (JPG, PNG, WebP o similar).',
+      error: 'Selecciona un archivo de imagen válido (JPG, PNG, WebP o HEIC/HEIF).',
     };
   }
   if (file.size <= 0) {
@@ -77,34 +80,21 @@ export async function saveCustomWelcomePortrait(
     throw new Error(validation.error ?? 'Imagen no válida.');
   }
 
-  let width: number | undefined;
-  let height: number | undefined;
-  const previewUrl = URL.createObjectURL(file);
-
+  let prepared;
   try {
-    await new Promise<void>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => {
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          width = img.naturalWidth;
-          height = img.naturalHeight;
-        }
-        resolve();
-      };
-      img.onerror = () => reject(new Error('No se pudo leer esta imagen en el navegador.'));
-      img.src = previewUrl;
-    });
+    prepared = await prepareImageForImport(file);
   } catch (error) {
-    URL.revokeObjectURL(previewUrl);
-    throw error;
+    throw new Error(classifyStorageError(error).message);
   }
 
+  const previewUrl = URL.createObjectURL(prepared.fileToStore);
+
   const record: StoredWelcomePortraitRecord = {
-    blob: file,
-    mimeType: file.type || 'image/jpeg',
-    originalName: file.name,
-    width,
-    height,
+    blob: prepared.fileToStore,
+    mimeType: prepared.mimeType,
+    originalName: prepared.fileToStore.name,
+    width: prepared.originalWidth,
+    height: prepared.originalHeight,
     savedAt: Date.now(),
   };
 

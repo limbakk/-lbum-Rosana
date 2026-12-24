@@ -6,6 +6,7 @@ import type { PhotoCoordinates } from '../types/album';
  * sin modificar ni recodificar los bytes originales.
  */
 
+const EXIF_TAG_ORIENTATION = 0x0112;
 const EXIF_TAG_DATETIME = 0x0132;
 const EXIF_TAG_EXIF_IFD_POINTER = 0x8769;
 const EXIF_TAG_GPS_IFD_POINTER = 0x8825;
@@ -18,10 +19,13 @@ const GPS_TAG_LONGITUDE_REF = 0x0003;
 const GPS_TAG_LONGITUDE = 0x0004;
 
 const MAX_EXIF_SCAN_BYTES = 256 * 1024;
+const MAX_ISOBMFF_META_BYTES = 4 * 1024 * 1024;
+const MAX_ISOBMFF_EXIF_ITEM_BYTES = 512 * 1024;
 
 export interface ExifExtractedMetadata {
   capturedAt: number | null;
   gpsCoords: PhotoCoordinates | null;
+  orientation?: number;
 }
 
 function readAscii(view: DataView, offset: number, length: number): string {
@@ -37,6 +41,32 @@ function readAscii(view: DataView, offset: number, length: number): string {
     result += String.fromCharCode(code);
   }
   return result.trim();
+}
+
+function readFourCCFromView(view: DataView, offset: number): string {
+  if (offset < 0 || offset + 4 > view.byteLength) {
+    return '';
+  }
+  return String.fromCharCode(
+    view.getUint8(offset),
+    view.getUint8(offset + 1),
+    view.getUint8(offset + 2),
+    view.getUint8(offset + 3),
+  );
+}
+
+function readUnsignedIntBE(view: DataView, offset: number, byteSize: number): number | null {
+  if (byteSize === 0) {
+    return 0;
+  }
+  if (offset < 0 || offset + byteSize > view.byteLength) {
+    return null;
+  }
+  let value = 0;
+  for (let i = 0; i < byteSize; i++) {
+    value = value * 256 + view.getUint8(offset + i);
+  }
+  return Number.isSafeInteger(value) ? value : null;
 }
 
 /**
@@ -209,14 +239,101 @@ function parseGpsIfd(
   };
 }
 
+function parseTiffExifMetadata(
+  view: DataView,
+  tiffStart: number,
+): ExifExtractedMetadata {
+  if (tiffStart < 0 || tiffStart + 8 > view.byteLength) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+  const endianTag = view.getUint16(tiffStart, false);
+  const littleEndian =
+    endianTag === 0x4949 ? true : endianTag === 0x4d4d ? false : null;
+  if (littleEndian === null) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+  if (view.getUint16(tiffStart + 2, littleEndian) !== 0x002a) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+
+  const ifd0Offset = tiffStart + view.getUint32(tiffStart + 4, littleEndian);
+  if (ifd0Offset + 2 > view.byteLength) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+
+  const entryCount = view.getUint16(ifd0Offset, littleEndian);
+  let exifIfdOffset: number | null = null;
+  let gpsIfdOffset: number | null = null;
+  let fallbackDateTime: number | null = null;
+  let orientation: number | undefined;
+
+  for (let i = 0; i < entryCount; i++) {
+    const entryOffset = ifd0Offset + 2 + i * 12;
+    if (entryOffset + 12 > view.byteLength) {
+      break;
+    }
+    const tag = view.getUint16(entryOffset, littleEndian);
+    if (tag === EXIF_TAG_EXIF_IFD_POINTER) {
+      exifIfdOffset = tiffStart + view.getUint32(entryOffset + 8, littleEndian);
+    } else if (tag === EXIF_TAG_GPS_IFD_POINTER) {
+      gpsIfdOffset = tiffStart + view.getUint32(entryOffset + 8, littleEndian);
+    } else if (tag === EXIF_TAG_DATETIME) {
+      fallbackDateTime = parseExifDateString(
+        readIfdString(view, tiffStart, entryOffset, littleEndian),
+      );
+    } else if (tag === EXIF_TAG_ORIENTATION) {
+      const value = view.getUint16(entryOffset + 8, littleEndian);
+      if (value >= 1 && value <= 8) {
+        orientation = value;
+      }
+    }
+  }
+
+  let capturedAt: number | null = null;
+  if (exifIfdOffset !== null && exifIfdOffset + 2 <= view.byteLength) {
+    const exifEntryCount = view.getUint16(exifIfdOffset, littleEndian);
+    let originalDate: number | null = null;
+    let digitizedDate: number | null = null;
+
+    for (let i = 0; i < exifEntryCount; i++) {
+      const entryOffset = exifIfdOffset + 2 + i * 12;
+      if (entryOffset + 12 > view.byteLength) {
+        break;
+      }
+      const tag = view.getUint16(entryOffset, littleEndian);
+      if (tag === EXIF_TAG_DATETIME_ORIGINAL) {
+        originalDate = parseExifDateString(
+          readIfdString(view, tiffStart, entryOffset, littleEndian),
+        );
+      } else if (tag === EXIF_TAG_DATETIME_DIGITIZED) {
+        digitizedDate = parseExifDateString(
+          readIfdString(view, tiffStart, entryOffset, littleEndian),
+        );
+      }
+    }
+
+    capturedAt = originalDate ?? digitizedDate ?? fallbackDateTime;
+  } else {
+    capturedAt = fallbackDateTime;
+  }
+
+  const gpsCoords =
+    gpsIfdOffset !== null
+      ? parseGpsIfd(view, tiffStart, gpsIfdOffset, littleEndian, capturedAt)
+      : null;
+
+  return {
+    capturedAt,
+    gpsCoords,
+    ...(orientation !== undefined ? { orientation } : {}),
+  };
+}
+
 /**
- * Extrae conjuntamente la fecha original de captura y las coordenadas GPS EXIF
+ * Extrae conjuntamente fecha de captura, coordenadas GPS y orientación EXIF
  * desde un `ArrayBuffer` JPEG con encabezado EXIF/TIFF. Nunca lanza errores.
  */
 export function parseExifMetadataFromBuffer(buffer: ArrayBuffer): ExifExtractedMetadata {
-  let capturedAt: number | null = null;
-  let gpsCoords: PhotoCoordinates | null = null;
-
   try {
     const view = new DataView(buffer);
     if (view.byteLength < 12) {
@@ -250,79 +367,7 @@ export function parseExifMetadataFromBuffer(buffer: ArrayBuffer): ExifExtractedM
       if (marker === 0xffe1 && segmentLength >= 14) {
         const exifHeader = readAscii(view, offset + 2, 6);
         if (exifHeader === 'Exif') {
-          const tiffStart = offset + 8;
-          if (tiffStart + 8 > view.byteLength) {
-            return { capturedAt: null, gpsCoords: null };
-          }
-          const endianTag = view.getUint16(tiffStart, false);
-          const littleEndian =
-            endianTag === 0x4949 ? true : endianTag === 0x4d4d ? false : null;
-          if (littleEndian === null) {
-            return { capturedAt: null, gpsCoords: null };
-          }
-          if (view.getUint16(tiffStart + 2, littleEndian) !== 0x002a) {
-            return { capturedAt: null, gpsCoords: null };
-          }
-
-          const ifd0Offset = tiffStart + view.getUint32(tiffStart + 4, littleEndian);
-          if (ifd0Offset + 2 > view.byteLength) {
-            return { capturedAt: null, gpsCoords: null };
-          }
-
-          const entryCount = view.getUint16(ifd0Offset, littleEndian);
-          let exifIfdOffset: number | null = null;
-          let gpsIfdOffset: number | null = null;
-          let fallbackDateTime: number | null = null;
-
-          for (let i = 0; i < entryCount; i++) {
-            const entryOffset = ifd0Offset + 2 + i * 12;
-            if (entryOffset + 12 > view.byteLength) {
-              break;
-            }
-            const tag = view.getUint16(entryOffset, littleEndian);
-            if (tag === EXIF_TAG_EXIF_IFD_POINTER) {
-              exifIfdOffset = tiffStart + view.getUint32(entryOffset + 8, littleEndian);
-            } else if (tag === EXIF_TAG_GPS_IFD_POINTER) {
-              gpsIfdOffset = tiffStart + view.getUint32(entryOffset + 8, littleEndian);
-            } else if (tag === EXIF_TAG_DATETIME) {
-              fallbackDateTime = parseExifDateString(
-                readIfdString(view, tiffStart, entryOffset, littleEndian),
-              );
-            }
-          }
-
-          if (exifIfdOffset !== null && exifIfdOffset + 2 <= view.byteLength) {
-            const exifEntryCount = view.getUint16(exifIfdOffset, littleEndian);
-            let originalDate: number | null = null;
-            let digitizedDate: number | null = null;
-
-            for (let i = 0; i < exifEntryCount; i++) {
-              const entryOffset = exifIfdOffset + 2 + i * 12;
-              if (entryOffset + 12 > view.byteLength) {
-                break;
-              }
-              const tag = view.getUint16(entryOffset, littleEndian);
-              if (tag === EXIF_TAG_DATETIME_ORIGINAL) {
-                originalDate = parseExifDateString(
-                  readIfdString(view, tiffStart, entryOffset, littleEndian),
-                );
-              } else if (tag === EXIF_TAG_DATETIME_DIGITIZED) {
-                digitizedDate = parseExifDateString(
-                  readIfdString(view, tiffStart, entryOffset, littleEndian),
-                );
-              }
-            }
-
-            capturedAt = originalDate ?? digitizedDate ?? fallbackDateTime;
-          } else {
-            capturedAt = fallbackDateTime;
-          }
-
-          if (gpsIfdOffset !== null) {
-            gpsCoords = parseGpsIfd(view, tiffStart, gpsIfdOffset, littleEndian, capturedAt);
-          }
-
-          return { capturedAt, gpsCoords };
+          return parseTiffExifMetadata(view, offset + 8);
         }
       }
 
@@ -332,7 +377,380 @@ export function parseExifMetadataFromBuffer(buffer: ArrayBuffer): ExifExtractedM
     return { capturedAt: null, gpsCoords: null };
   }
 
-  return { capturedAt, gpsCoords };
+  return { capturedAt: null, gpsCoords: null };
+}
+
+interface IsobmffBoxHeader {
+  type: string;
+  headerSize: number;
+  boxSize: number;
+  payloadStart: number;
+  end: number;
+}
+
+function readBoxHeader(
+  view: DataView,
+  offset: number,
+  containerEnd: number,
+): IsobmffBoxHeader | null {
+  if (offset < 0 || offset + 8 > containerEnd) {
+    return null;
+  }
+  const size32 = view.getUint32(offset, false);
+  const type = readFourCCFromView(view, offset + 4);
+  if (!type) {
+    return null;
+  }
+
+  let headerSize = 8;
+  let boxSize = size32;
+  if (size32 === 1) {
+    if (offset + 16 > containerEnd) {
+      return null;
+    }
+    const high = view.getUint32(offset + 8, false);
+    const low = view.getUint32(offset + 12, false);
+    const size64 = high * 0x100000000 + low;
+    if (!Number.isSafeInteger(size64) || size64 < 16) {
+      return null;
+    }
+    headerSize = 16;
+    boxSize = size64;
+  } else if (size32 === 0) {
+    boxSize = containerEnd - offset;
+  } else if (size32 < 8) {
+    return null;
+  }
+
+  const end = Math.min(containerEnd, offset + boxSize);
+  const payloadStart = offset + headerSize;
+  if (end <= offset || payloadStart > end) {
+    return null;
+  }
+
+  return { type, headerSize, boxSize, payloadStart, end };
+}
+
+interface ExifItemLocation {
+  constructionMethod: number;
+  extents: Array<{ offset: number; length: number }>;
+}
+
+function parseExifItemFromMetaPayload(
+  metaView: DataView,
+  metaPayloadStart: number,
+  metaEnd: number,
+): { location: ExifItemLocation | null; idatRange: { start: number; end: number } | null } {
+  // `meta` is a FullBox: skip 4 bytes (version + flags).
+  let pos = metaPayloadStart + 4;
+  if (pos >= metaEnd) {
+    return { location: null, idatRange: null };
+  }
+
+  const exifItemIds = new Set<number>();
+  let ilocBox: IsobmffBoxHeader | null = null;
+  let idatRange: { start: number; end: number } | null = null;
+
+  while (pos + 8 <= metaEnd) {
+    const box = readBoxHeader(metaView, pos, metaEnd);
+    if (!box) {
+      break;
+    }
+
+    if (box.type === 'iinf' && box.payloadStart + 4 <= box.end) {
+      const version = metaView.getUint8(box.payloadStart);
+      let cursor = box.payloadStart + 4;
+      let entryCount = 0;
+      if (version === 0) {
+        if (cursor + 2 <= box.end) {
+          entryCount = metaView.getUint16(cursor, false);
+          cursor += 2;
+        }
+      } else {
+        if (cursor + 4 <= box.end) {
+          entryCount = metaView.getUint32(cursor, false);
+          cursor += 4;
+        }
+      }
+
+      for (let i = 0; i < entryCount && cursor + 8 <= box.end; i++) {
+        const infe = readBoxHeader(metaView, cursor, box.end);
+        if (!infe) {
+          break;
+        }
+        if (infe.type === 'infe' && infe.payloadStart + 4 <= infe.end) {
+          const infeVer = metaView.getUint8(infe.payloadStart);
+          const p = infe.payloadStart + 4;
+          if (infeVer === 2 && p + 8 <= infe.end) {
+            const itemId = metaView.getUint16(p, false);
+            const itemType = readFourCCFromView(metaView, p + 4);
+            if (itemType === 'Exif') {
+              exifItemIds.add(itemId);
+            }
+          } else if (infeVer === 3 && p + 10 <= infe.end) {
+            const itemId = metaView.getUint32(p, false);
+            const itemType = readFourCCFromView(metaView, p + 6);
+            if (itemType === 'Exif') {
+              exifItemIds.add(itemId);
+            }
+          }
+        }
+        cursor = infe.end;
+      }
+    } else if (box.type === 'iloc') {
+      ilocBox = box;
+    } else if (box.type === 'idat') {
+      idatRange = { start: box.payloadStart, end: box.end };
+    }
+
+    pos = box.end;
+  }
+
+  if (exifItemIds.size === 0 || !ilocBox || ilocBox.payloadStart + 8 > ilocBox.end) {
+    return { location: null, idatRange };
+  }
+
+  const version = metaView.getUint8(ilocBox.payloadStart);
+  const sizesByte1 = metaView.getUint8(ilocBox.payloadStart + 4);
+  const sizesByte2 = metaView.getUint8(ilocBox.payloadStart + 5);
+  const offsetSize = (sizesByte1 >> 4) & 0x0f;
+  const lengthSize = sizesByte1 & 0x0f;
+  const baseOffsetSize = (sizesByte2 >> 4) & 0x0f;
+  const indexSize = version === 1 || version === 2 ? sizesByte2 & 0x0f : 0;
+
+  let cursor = ilocBox.payloadStart + 6;
+  let itemCount = 0;
+  if (version < 2) {
+    if (cursor + 2 > ilocBox.end) return { location: null, idatRange };
+    itemCount = metaView.getUint16(cursor, false);
+    cursor += 2;
+  } else {
+    if (cursor + 4 > ilocBox.end) return { location: null, idatRange };
+    itemCount = metaView.getUint32(cursor, false);
+    cursor += 4;
+  }
+
+  for (let i = 0; i < itemCount && cursor < ilocBox.end; i++) {
+    let itemId: number;
+    if (version < 2) {
+      if (cursor + 2 > ilocBox.end) break;
+      itemId = metaView.getUint16(cursor, false);
+      cursor += 2;
+    } else {
+      if (cursor + 4 > ilocBox.end) break;
+      itemId = metaView.getUint32(cursor, false);
+      cursor += 4;
+    }
+
+    let constructionMethod = 0;
+    if (version === 1 || version === 2) {
+      if (cursor + 2 > ilocBox.end) break;
+      constructionMethod = metaView.getUint16(cursor, false) & 0x0f;
+      cursor += 2;
+    }
+
+    if (cursor + 2 > ilocBox.end) break;
+    cursor += 2; // data_reference_index
+
+    const baseOffset = readUnsignedIntBE(metaView, cursor, baseOffsetSize);
+    if (baseOffset === null) break;
+    cursor += baseOffsetSize;
+
+    if (cursor + 2 > ilocBox.end) break;
+    const extentCount = metaView.getUint16(cursor, false);
+    cursor += 2;
+
+    const extents: Array<{ offset: number; length: number }> = [];
+    let valid = true;
+    for (let e = 0; e < extentCount; e++) {
+      if (indexSize > 0) {
+        if (cursor + indexSize > ilocBox.end) {
+          valid = false;
+          break;
+        }
+        cursor += indexSize;
+      }
+      const extOffset = readUnsignedIntBE(metaView, cursor, offsetSize);
+      if (extOffset === null) {
+        valid = false;
+        break;
+      }
+      cursor += offsetSize;
+      const extLength = readUnsignedIntBE(metaView, cursor, lengthSize);
+      if (extLength === null) {
+        valid = false;
+        break;
+      }
+      cursor += lengthSize;
+
+      extents.push({ offset: baseOffset + extOffset, length: extLength });
+    }
+
+    if (!valid) {
+      break;
+    }
+
+    if (exifItemIds.has(itemId) && extents.length > 0) {
+      return {
+        location: { constructionMethod, extents },
+        idatRange,
+      };
+    }
+  }
+
+  return { location: null, idatRange };
+}
+
+function parseHeifExifItemPayload(buffer: ArrayBuffer): ExifExtractedMetadata {
+  const view = new DataView(buffer);
+  if (view.byteLength < 12) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+  // ISO/IEC 23008-12 Annex A.2.1: first 4 bytes are big-endian offset to TIFF header.
+  const tiffOffsetAfterPrefix = view.getUint32(0, false);
+  let tiffStart = 4 + tiffOffsetAfterPrefix;
+  if (tiffStart + 8 > view.byteLength) {
+    return { capturedAt: null, gpsCoords: null };
+  }
+  if (readAscii(view, tiffStart, 6) === 'Exif') {
+    tiffStart += 6;
+  }
+  return parseTiffExifMetadata(view, tiffStart);
+}
+
+/**
+ * Extrae metadatos EXIF (fecha original, GPS y orientación) desde un `ArrayBuffer`
+ * ISOBMFF (HEIC/HEIF). Nunca lanza errores.
+ */
+export function parseHeifExifMetadataFromBuffer(buffer: ArrayBuffer): ExifExtractedMetadata {
+  try {
+    const view = new DataView(buffer);
+    if (view.byteLength < 24 || readFourCCFromView(view, 4) !== 'ftyp') {
+      return { capturedAt: null, gpsCoords: null };
+    }
+
+    let pos = 0;
+    while (pos + 8 <= view.byteLength) {
+      const box = readBoxHeader(view, pos, view.byteLength);
+      if (!box) {
+        break;
+      }
+      if (box.type === 'meta') {
+        const { location, idatRange } = parseExifItemFromMetaPayload(
+          view,
+          box.payloadStart,
+          box.end,
+        );
+        if (!location || location.extents.length === 0) {
+          return { capturedAt: null, gpsCoords: null };
+        }
+        const totalLength = location.extents.reduce((sum, ext) => sum + ext.length, 0);
+        if (totalLength <= 0 || totalLength > MAX_ISOBMFF_EXIF_ITEM_BYTES) {
+          return { capturedAt: null, gpsCoords: null };
+        }
+
+        const assembled = new Uint8Array(totalLength);
+        let writeCursor = 0;
+        for (const ext of location.extents) {
+          const base =
+            location.constructionMethod === 1 && idatRange ? idatRange.start : 0;
+          const start = base + ext.offset;
+          const end = start + ext.length;
+          if (start < 0 || end > view.byteLength) {
+            return { capturedAt: null, gpsCoords: null };
+          }
+          assembled.set(new Uint8Array(buffer, start, ext.length), writeCursor);
+          writeCursor += ext.length;
+        }
+        return parseHeifExifItemPayload(assembled.buffer);
+      }
+      pos = box.end;
+    }
+  } catch {
+    return { capturedAt: null, gpsCoords: null };
+  }
+
+  return { capturedAt: null, gpsCoords: null };
+}
+
+async function extractHeifExifMetadataFromBlob(
+  file: Blob,
+): Promise<ExifExtractedMetadata> {
+  let pos = 0;
+  const fileSize = file.size;
+  let steps = 0;
+
+  while (pos + 8 <= fileSize && steps < 64) {
+    steps += 1;
+    const headerBuf = await file.slice(pos, Math.min(fileSize, pos + 16)).arrayBuffer();
+    const headerView = new DataView(headerBuf);
+    if (headerView.byteLength < 8) {
+      break;
+    }
+
+    const size32 = headerView.getUint32(0, false);
+    const type = readFourCCFromView(headerView, 4);
+    let headerSize = 8;
+    let boxSize = size32;
+    if (size32 === 1) {
+      if (headerView.byteLength < 16) break;
+      const high = headerView.getUint32(8, false);
+      const low = headerView.getUint32(12, false);
+      boxSize = high * 0x100000000 + low;
+      headerSize = 16;
+    } else if (size32 === 0) {
+      boxSize = fileSize - pos;
+    } else if (size32 < 8) {
+      break;
+    }
+
+    const end = Math.min(fileSize, pos + boxSize);
+    if (end <= pos) {
+      break;
+    }
+
+    if (type === 'meta') {
+      const metaSize = end - pos;
+      if (metaSize > MAX_ISOBMFF_META_BYTES) {
+        return { capturedAt: null, gpsCoords: null };
+      }
+      const metaBuf = await file.slice(pos, end).arrayBuffer();
+      const metaView = new DataView(metaBuf);
+      const { location, idatRange } = parseExifItemFromMetaPayload(
+        metaView,
+        headerSize,
+        metaBuf.byteLength,
+      );
+      if (!location || location.extents.length === 0) {
+        return { capturedAt: null, gpsCoords: null };
+      }
+      const totalLength = location.extents.reduce((sum, ext) => sum + ext.length, 0);
+      if (totalLength <= 0 || totalLength > MAX_ISOBMFF_EXIF_ITEM_BYTES) {
+        return { capturedAt: null, gpsCoords: null };
+      }
+
+      const assembled = new Uint8Array(totalLength);
+      let writeCursor = 0;
+      for (const ext of location.extents) {
+        const start =
+          location.constructionMethod === 1 && idatRange
+            ? pos + idatRange.start + ext.offset
+            : ext.offset;
+        const extEnd = start + ext.length;
+        if (start < 0 || extEnd > fileSize) {
+          return { capturedAt: null, gpsCoords: null };
+        }
+        const chunk = new Uint8Array(await file.slice(start, extEnd).arrayBuffer());
+        assembled.set(chunk, writeCursor);
+        writeCursor += chunk.byteLength;
+      }
+      return parseHeifExifItemPayload(assembled.buffer);
+    }
+
+    pos = end;
+  }
+
+  return { capturedAt: null, gpsCoords: null };
 }
 
 /**
@@ -350,30 +768,42 @@ export function extractExifGpsCoordinatesFromBuffer(buffer: ArrayBuffer): PhotoC
 }
 
 /**
- * Lee únicamente los primeros 256 KB de un archivo JPEG local para obtener
- * su fecha EXIF y coordenadas GPS originales sin alterar ni recodificar el archivo.
+ * Lee selectivamente los metadatos EXIF (fecha original, GPS y orientación) desde
+ * archivos JPEG o HEIC/HEIF locales sin alterar ni subir el archivo completo.
  */
 export async function extractExifMetadataFromFile(
   file: Blob,
 ): Promise<ExifExtractedMetadata> {
-  if (!file || typeof file.slice !== 'function') {
-    return { capturedAt: null, gpsCoords: null };
-  }
-  const type = (file.type || '').toLowerCase();
-  if (type && type !== 'image/jpeg' && type !== 'image/jpg') {
+  if (!file || typeof file.slice !== 'function' || file.size < 12) {
     return { capturedAt: null, gpsCoords: null };
   }
   try {
-    const slice = file.slice(0, MAX_EXIF_SCAN_BYTES);
-    const buffer = await slice.arrayBuffer();
-    return parseExifMetadataFromBuffer(buffer);
+    const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    // Firma JPEG SOI (0xFF 0xD8)
+    if (head.length >= 2 && head[0] === 0xff && head[1] === 0xd8) {
+      const slice = file.slice(0, MAX_EXIF_SCAN_BYTES);
+      const buffer = await slice.arrayBuffer();
+      return parseExifMetadataFromBuffer(buffer);
+    }
+    // Firma ISOBMFF (ftyp) para HEIC/HEIF/AVIF
+    if (
+      head.length >= 8 &&
+      head[4] === 0x66 && // f
+      head[5] === 0x74 && // t
+      head[6] === 0x79 && // y
+      head[7] === 0x70    // p
+    ) {
+      return await extractHeifExifMetadataFromBlob(file);
+    }
   } catch {
     return { capturedAt: null, gpsCoords: null };
   }
+
+  return { capturedAt: null, gpsCoords: null };
 }
 
 /**
- * Lee únicamente los primeros 256 KB de un archivo JPEG local para obtener su fecha EXIF.
+ * Lee selectivamente la fecha EXIF desde un archivo local JPEG o HEIC/HEIF.
  */
 export async function extractExifCaptureTimestamp(
   file: Blob,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SEED_ALBUMS } from '../data/seedAlbums';
 import { albumRepository } from '../storage/albumRepository';
-import { generateThumbnail } from '../storage/thumbnailGenerator';
+import { generateThumbnail, prepareImageForImport } from '../storage/thumbnailGenerator';
 import type {
   AlbumSection,
   PhotoItem,
@@ -27,7 +27,6 @@ import {
   updatePhotoInAlbum,
   type AlbumMetadataPatch,
 } from '../utils/albumLogic';
-import { extractExifMetadataFromFile } from '../utils/exifDate';
 import {
   extractVideoMetadataAndPoster,
   isSupportedMediaFile,
@@ -61,6 +60,7 @@ function makeToast(
   tone: UploadFeedbackMessage['tone'],
   text: string,
   detail?: string,
+  action?: { label: string; onAction: () => void },
 ): UploadFeedbackMessage {
   return {
     id: `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -68,6 +68,7 @@ function makeToast(
     text,
     detail,
     dismissible: tone !== 'progress',
+    ...(action ? { actionLabel: action.label, onAction: action.onAction } : {}),
   };
 }
 
@@ -80,6 +81,12 @@ export function useAlbumStore() {
   const [toast, setToast] = useState<UploadFeedbackMessage | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const uploadQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const failedAddRetryRef = useRef<{ albumId: string; files: File[] } | null>(null);
+  const failedReplaceRetryRef = useRef<{
+    albumId: string;
+    photo: PhotoItem;
+    file: File;
+  } | null>(null);
 
   const syncAlbums = useCallback(
     (updater: (prev: AlbumSection[]) => AlbumSection[]): AlbumSection[] => {
@@ -113,6 +120,8 @@ export function useAlbumStore() {
       window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
     }
+    failedAddRetryRef.current = null;
+    failedReplaceRetryRef.current = null;
     setToast(null);
   }, []);
 
@@ -166,8 +175,10 @@ export function useAlbumStore() {
         const total = files.length;
         let savedCount = 0;
         let failedCount = 0;
+        let convertedHeicCount = 0;
         let lastErrorMessage = '';
         let lastCodecWarning = '';
+        const failedFiles: File[] = [];
 
         for (let i = 0; i < total; i++) {
           const file = files[i];
@@ -182,7 +193,15 @@ export function useAlbumStore() {
 
           if (!isSupportedMediaFile(file)) {
             failedCount += 1;
-            lastErrorMessage = `«${file.name}» no es un formato de imagen ni vídeo MP4/MOV compatible.`;
+            failedFiles.push(file);
+            lastErrorMessage = `«${file.name}» no es un formato de imagen (JPG, PNG, WebP, HEIC/HEIF) ni vídeo MP4/MOV compatible.`;
+            continue;
+          }
+
+          if (file.size <= 0) {
+            failedCount += 1;
+            failedFiles.push(file);
+            lastErrorMessage = `«${file.name}» está vacío o dañado y no se pudo leer.`;
             continue;
           }
 
@@ -191,6 +210,7 @@ export function useAlbumStore() {
             const headroom = checkStorageHeadroom(estimate, file.size);
             if (!headroom.ok) {
               failedCount += 1;
+              failedFiles.push(file);
               lastErrorMessage =
                 headroom.reason ??
                 `No queda suficiente espacio en el dispositivo para guardar este ${itemWord}.`;
@@ -278,23 +298,26 @@ export function useAlbumStore() {
               );
               savedCount += 1;
             } else {
-              const [generated, exifMeta] = await Promise.all([
-                generateThumbnail(file),
-                extractExifMetadataFromFile(file),
-              ]);
-              const effectiveDateLabel = exifMeta.capturedAt
-                ? formatSpanishDateLabel(new Date(exifMeta.capturedAt))
+              const prepared = await prepareImageForImport(file);
+              if (prepared.convertedFromHeic) {
+                convertedHeicCount += 1;
+              }
+              const effectiveDateLabel = prepared.exifMeta.capturedAt
+                ? formatSpanishDateLabel(new Date(prepared.exifMeta.capturedAt))
                 : dateLabel;
               const committedPhoto: PhotoItem = {
                 ...optimisticPhoto,
                 dateLabel: effectiveDateLabel,
                 alt: `Fotografía de ${effectiveDateLabel}`,
-                ...(exifMeta.capturedAt ? { capturedAt: exifMeta.capturedAt } : {}),
-                ...(exifMeta.gpsCoords
-                  ? { exifCoords: exifMeta.gpsCoords, locationSource: 'exif' as const }
+                mimeType: prepared.mimeType,
+                originalName: prepared.fileToStore.name,
+                byteSize: prepared.fileToStore.size,
+                ...(prepared.exifMeta.capturedAt ? { capturedAt: prepared.exifMeta.capturedAt } : {}),
+                ...(prepared.exifMeta.gpsCoords
+                  ? { exifCoords: prepared.exifMeta.gpsCoords, locationSource: 'exif' as const }
                   : {}),
-                width: generated.originalWidth,
-                height: generated.originalHeight,
+                width: prepared.originalWidth,
+                height: prepared.originalHeight,
                 mediaType: 'image',
                 isSaving: false,
               };
@@ -307,14 +330,14 @@ export function useAlbumStore() {
               );
 
               await albumRepository.commitPhotoAndAlbums(
-                file,
+                prepared.fileToStore,
                 storageKey,
-                generated.thumbnailBlob,
+                prepared.thumbnailBlob,
                 {
-                  width: generated.originalWidth,
-                  height: generated.originalHeight,
-                  thumbWidth: generated.thumbnailWidth,
-                  thumbHeight: generated.thumbnailHeight,
+                  width: prepared.originalWidth,
+                  height: prepared.originalHeight,
+                  thumbWidth: prepared.thumbnailWidth,
+                  thumbHeight: prepared.thumbnailHeight,
                 },
                 nextAlbumsToPersist,
               );
@@ -345,9 +368,39 @@ export function useAlbumStore() {
 
             const classified = classifyStorageError(error);
             failedCount += 1;
+            failedFiles.push(file);
             lastErrorMessage = classified.message;
           }
         }
+
+        if (failedFiles.length > 0) {
+          failedAddRetryRef.current = { albumId, files: failedFiles };
+          failedReplaceRetryRef.current = null;
+        } else {
+          failedAddRetryRef.current = null;
+        }
+
+        const retryAction =
+          failedFiles.length > 0
+            ? {
+                label: 'Reintentar',
+                onAction: () => {
+                  const pending = failedAddRetryRef.current;
+                  if (!pending) {
+                    return;
+                  }
+                  failedAddRetryRef.current = null;
+                  addPhotosFromFiles(pending.albumId, pending.files);
+                },
+              }
+            : undefined;
+
+        const conversionNote =
+          convertedHeicCount > 0
+            ? convertedHeicCount === 1
+              ? 'HEIC convertido localmente a JPG para máxima compatibilidad, conservando fecha y GPS.'
+              : `${convertedHeicCount} fotos HEIC convertidas localmente a JPG, conservando fecha y GPS.`
+            : '';
 
         if (savedCount > 0 && failedCount === 0) {
           showToast(
@@ -356,9 +409,9 @@ export function useAlbumStore() {
               savedCount === 1
                 ? 'Elemento guardado localmente'
                 : `${savedCount} elementos guardados localmente`,
-              lastCodecWarning || 'Conservados de forma privada en este dispositivo.',
+              lastCodecWarning || conversionNote || 'Conservados de forma privada en este dispositivo.',
             ),
-            lastCodecWarning ? 5200 : 3400,
+            lastCodecWarning || conversionNote ? 5200 : 3400,
           );
         } else if (savedCount > 0 && failedCount > 0) {
           showToast(
@@ -366,6 +419,7 @@ export function useAlbumStore() {
               'warning',
               `${savedCount} guardados · ${failedCount} no pudieron guardarse`,
               lastErrorMessage,
+              retryAction,
             ),
           );
         } else if (failedCount > 0) {
@@ -376,6 +430,7 @@ export function useAlbumStore() {
                 ? 'No se pudo guardar el archivo'
                 : `No se pudieron guardar ${failedCount} archivos`,
               lastErrorMessage,
+              retryAction,
             ),
           );
         }
@@ -504,14 +559,11 @@ export function useAlbumStore() {
               videoMeta.codecWarning ? 5200 : 3200,
             );
           } else {
-            const [generated, exifMeta] = await Promise.all([
-              generateThumbnail(file),
-              extractExifMetadataFromFile(file),
-            ]);
-            const effectiveDateLabel = exifMeta.capturedAt
-              ? formatSpanishDateLabel(new Date(exifMeta.capturedAt))
+            const prepared = await prepareImageForImport(file);
+            const effectiveDateLabel = prepared.exifMeta.capturedAt
+              ? formatSpanishDateLabel(new Date(prepared.exifMeta.capturedAt))
               : dateLabel;
-            const tempOrigUrl = URL.createObjectURL(file);
+            const tempOrigUrl = URL.createObjectURL(prepared.fileToStore);
 
             const replacement: PhotoItem = {
               id: existingPhoto.id,
@@ -520,25 +572,25 @@ export function useAlbumStore() {
               alt: `Fotografía de ${effectiveDateLabel}`,
               caption: '',
               dateLabel: effectiveDateLabel,
-              ...(exifMeta.capturedAt ? { capturedAt: exifMeta.capturedAt } : {}),
+              ...(prepared.exifMeta.capturedAt ? { capturedAt: prepared.exifMeta.capturedAt } : {}),
               ...(existingPhoto.location ? { location: existingPhoto.location } : {}),
               ...(existingPhoto.locationCoords
                 ? { locationCoords: existingPhoto.locationCoords }
                 : {}),
-              ...(exifMeta.gpsCoords
-                ? { exifCoords: exifMeta.gpsCoords, locationSource: 'exif' as const }
+              ...(prepared.exifMeta.gpsCoords
+                ? { exifCoords: prepared.exifMeta.gpsCoords, locationSource: 'exif' as const }
                 : existingPhoto.exifCoords
                   ? { exifCoords: existingPhoto.exifCoords, locationSource: 'exif' as const }
                   : existingPhoto.locationSource
                     ? { locationSource: existingPhoto.locationSource }
                     : {}),
               storageKey: newStorageKey,
-              mimeType: effectiveMime,
-              originalName: file.name,
-              byteSize: file.size,
+              mimeType: prepared.mimeType,
+              originalName: prepared.fileToStore.name,
+              byteSize: prepared.fileToStore.size,
               mediaType: 'image',
-              width: generated.originalWidth,
-              height: generated.originalHeight,
+              width: prepared.originalWidth,
+              height: prepared.originalHeight,
               addedAt: Date.now(),
               isSaving: false,
               loadError: false,
@@ -552,14 +604,14 @@ export function useAlbumStore() {
             );
 
             await albumRepository.replacePhotoAndAlbums(
-              file,
+              prepared.fileToStore,
               newStorageKey,
-              generated.thumbnailBlob,
+              prepared.thumbnailBlob,
               {
-                width: generated.originalWidth,
-                height: generated.originalHeight,
-                thumbWidth: generated.thumbnailWidth,
-                thumbHeight: generated.thumbnailHeight,
+                width: prepared.originalWidth,
+                height: prepared.originalHeight,
+                thumbWidth: prepared.thumbnailWidth,
+                thumbHeight: prepared.thumbnailHeight,
               },
               nextAlbums,
               previousStorageKey,
@@ -580,22 +632,38 @@ export function useAlbumStore() {
               albumRepository.revokeTemporaryUrl(tempOrigUrl);
             }
 
+            failedReplaceRetryRef.current = null;
             showToast(
               makeToast(
                 'success',
                 'Fotografía reemplazada',
-                'Se ha conservado su posición en el álbum.',
+                prepared.convertedFromHeic
+                  ? 'HEIC convertido localmente a JPG conservando su posición, fecha y GPS.'
+                  : 'Se ha conservado su posición en el álbum.',
               ),
-              3200,
+              prepared.convertedFromHeic ? 4600 : 3200,
             );
           }
         } catch (error) {
+          failedReplaceRetryRef.current = { albumId, photo: existingPhoto, file };
+          failedAddRetryRef.current = null;
           const classified = classifyStorageError(error);
           showToast(
             makeToast(
               'error',
               'No se pudo reemplazar el archivo',
               classified.message,
+              {
+                label: 'Reintentar',
+                onAction: () => {
+                  const pending = failedReplaceRetryRef.current;
+                  if (!pending) {
+                    return;
+                  }
+                  failedReplaceRetryRef.current = null;
+                  replacePhotoFromFile(pending.albumId, pending.photo, pending.file);
+                },
+              },
             ),
           );
         }

@@ -39,6 +39,16 @@ export function SaveFeedbackToast({ message, onDismiss }: SaveFeedbackToastProps
               {message.detail}
             </p>
           )}
+          {message.actionLabel && message.onAction && (
+            <button
+              type="button"
+              onClick={message.onAction}
+              data-testid="toast-action-btn"
+              className="press-feedback mt-2.5 inline-flex min-h-[34px] items-center border border-accent/45 bg-transparent px-3.5 py-1 font-editorial text-[13.5px] tracking-[0.04em] text-accent transition-colors hover:border-accent/80 hover:bg-accent/10 focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            >
+              {message.actionLabel}
+            </button>
+          )}
         </div>
 
         {message.dismissible && (

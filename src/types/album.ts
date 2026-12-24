@@ -133,6 +133,8 @@ export interface UploadFeedbackMessage {
   text: string;
   detail?: string;
   dismissible: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export interface AlbumRepository {

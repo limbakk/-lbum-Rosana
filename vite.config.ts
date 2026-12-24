@@ -55,7 +55,8 @@ export default defineConfig(() => {
         },
         workbox: {
           navigateFallback: '/index.html',
-          globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2,wav}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,woff,woff2,wav,wasm}'],
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
@@ -117,6 +118,18 @@ export default defineConfig(() => {
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      exclude: ['libheif-js'],
+    },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('libheif-js')) {
+              return 'heic-codec';
+            }
+          },
+        },
+      },
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

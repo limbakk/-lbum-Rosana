@@ -31,6 +31,7 @@ import {
   type StoredPinConfig,
 } from '../security/pinCrypto';
 import type { AlbumSection } from '../types/album';
+import { SUPPORTED_IMAGE_ACCEPT } from '../utils/mediaHelpers';
 import { buildPermanentNfcUrl } from '../utils/nfcRouting';
 import {
   AMBIENT_TRACKS,
@@ -427,7 +428,7 @@ export function PrivacyAccessSheet({
                 <input
                   ref={welcomeInputRef}
                   type="file"
-                  accept="image/*"
+                  accept={SUPPORTED_IMAGE_ACCEPT}
                   data-testid="welcome-image-input"
                   className="hidden"
                   aria-label="Seleccionar imagen de bienvenida desde el dispositivo"

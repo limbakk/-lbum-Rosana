@@ -5,13 +5,18 @@ import path from 'node:path';
 import {
   LARGE_VIDEO_BACKUP_WARNING_BYTES,
   computeBackupMediaStats,
+  detectImageFormatFromBytes,
   formatMediaBytes,
   formatVideoDuration,
+  isHeicMimeOrName,
   isSupportedMediaFile,
   isVideoFile,
   isVideoItem,
+  mimeTypeFromDetectedImageFormat,
   normalizeVideoMimeType,
+  replaceFileExtensionWithJpg,
 } from './mediaHelpers';
+import { classifyStorageError } from './albumLogic';
 import {
   AMBIENT_TRACKS,
   APP_THEMES,
@@ -170,4 +175,81 @@ test('global color themes default to black-gold, validate IDs, and preserve musi
     const res = normalizeAppPreferences({ theme: theme.id });
     assert.equal(res.theme, theme.id);
   }
+});
+
+test('detectImageFormatFromBytes and mediaHelpers support iPhone HEIC/HEIF even with empty MIME', () => {
+  const makeFtyp = (major: string, compat: string[] = []): Uint8Array => {
+    const size = 16 + compat.length * 4;
+    const out = new Uint8Array(size);
+    new DataView(out.buffer).setUint32(0, size, false);
+    out.set([0x66, 0x74, 0x79, 0x70], 4); // ftyp
+    for (let i = 0; i < 4; i++) out[8 + i] = major.charCodeAt(i);
+    compat.forEach((brand, idx) => {
+      for (let i = 0; i < 4; i++) out[16 + idx * 4 + i] = brand.charCodeAt(i);
+    });
+    return out;
+  };
+
+  assert.equal(detectImageFormatFromBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'jpeg');
+  assert.equal(
+    detectImageFormatFromBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+    'png',
+  );
+  assert.equal(detectImageFormatFromBytes(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])), 'gif');
+  assert.equal(
+    detectImageFormatFromBytes(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])),
+    'webp',
+  );
+  assert.equal(detectImageFormatFromBytes(new Uint8Array([0x42, 0x4d, 0, 0])), 'bmp');
+  assert.equal(detectImageFormatFromBytes(makeFtyp('heic', ['mif1'])), 'heic');
+  assert.equal(detectImageFormatFromBytes(makeFtyp('mif1', ['heix'])), 'heic');
+  assert.equal(detectImageFormatFromBytes(makeFtyp('mif1')), 'heif');
+  assert.equal(detectImageFormatFromBytes(makeFtyp('avif', ['mif1'])), 'avif');
+  assert.equal(detectImageFormatFromBytes(makeFtyp('isom', ['mp42'])), 'unknown');
+
+  assert.equal(mimeTypeFromDetectedImageFormat('heic'), 'image/heic');
+  assert.equal(mimeTypeFromDetectedImageFormat('heif'), 'image/heif');
+  assert.equal(mimeTypeFromDetectedImageFormat('jpeg'), 'image/jpeg');
+
+  assert.equal(isHeicMimeOrName('image/heic', 'IMG_001.JPG'), true);
+  assert.equal(isHeicMimeOrName('', 'IMG_001.HEIC'), true);
+  assert.equal(isHeicMimeOrName('application/octet-stream', 'foto.heif'), true);
+  assert.equal(isHeicMimeOrName('image/jpeg', 'foto.jpg'), false);
+
+  assert.equal(isSupportedMediaFile({ type: '', name: 'IMG_1024.HEIC' }), true);
+  assert.equal(isSupportedMediaFile({ type: 'application/octet-stream', name: 'foto.heif' }), true);
+  assert.equal(isSupportedMediaFile({ type: '', name: 'foto.jpg' }), true);
+  assert.equal(isSupportedMediaFile({ type: '', name: 'documento.pdf' }), false);
+
+  assert.equal(replaceFileExtensionWithJpg('IMG_1234.HEIC'), 'IMG_1234.jpg');
+  assert.equal(replaceFileExtensionWithJpg('vacaciones.heif'), 'vacaciones.jpg');
+  assert.equal(replaceFileExtensionWithJpg('sinextension'), 'sinextension.jpg');
+});
+
+test('classifyStorageError distinguishes HEIC decode, corrupt, memory, unsupported, quota, and unavailable errors in Spanish', () => {
+  const heicErr = classifyStorageError(new Error('heic-decode: fallo al decodificar'));
+  assert.equal(heicErr.kind, 'heic_decode');
+  assert.match(heicErr.message, /HEIC\/HEIF/);
+  assert.match(heicErr.message, /JPG/);
+
+  const corruptErr = classifyStorageError(new Error('corrupt-image: archivo vacío'));
+  assert.equal(corruptErr.kind, 'corrupt');
+  assert.match(corruptErr.message, /vacío o dañado/);
+
+  const memErr = classifyStorageError(new Error('memory-limit: lienzo demasiado grande'));
+  assert.equal(memErr.kind, 'memory');
+  assert.match(memErr.message, /memoria/);
+
+  const rangeErr = classifyStorageError(new RangeError('Array buffer allocation failed'));
+  assert.equal(rangeErr.kind, 'memory');
+
+  const unsupErr = classifyStorageError(new Error('Formato de archivo no compatible.'));
+  assert.equal(unsupErr.kind, 'unsupported');
+  assert.match(unsupErr.message, /JPG, PNG, WebP o HEIC\/HEIF/);
+
+  const quotaErr = classifyStorageError({ name: 'QuotaExceededError', message: 'quota' });
+  assert.equal(quotaErr.kind, 'quota');
+
+  const idbErr = classifyStorageError({ name: 'SecurityError', message: 'indexeddb blocked' });
+  assert.equal(idbErr.kind, 'unavailable');
 });

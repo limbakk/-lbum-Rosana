@@ -16,6 +16,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "libheif-js": "^1.23.7",
     "lucide-react": "^0.546.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.1",

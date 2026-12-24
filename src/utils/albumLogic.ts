@@ -758,7 +758,15 @@ export function checkStorageHeadroom(
 }
 
 export interface ClassifiedStorageError {
-  kind: 'quota' | 'decode' | 'unsupported' | 'unavailable' | 'unknown';
+  kind:
+    | 'quota'
+    | 'decode'
+    | 'heic_decode'
+    | 'corrupt'
+    | 'memory'
+    | 'unsupported'
+    | 'unavailable'
+    | 'unknown';
   message: string;
 }
 
@@ -781,6 +789,36 @@ export function classifyStorageError(error: unknown): ClassifiedStorageError {
   }
 
   if (
+    msg.includes('memory-limit') ||
+    name === 'RangeError' ||
+    msg.includes('out of memory') ||
+    msg.includes('memoria insuficiente') ||
+    msg.includes('cannot allocate')
+  ) {
+    return {
+      kind: 'memory',
+      message:
+        'Esta fotografía es demasiado grande para procesarla con la memoria disponible del dispositivo. Cierra otras pestañas e inténtalo de nuevo.',
+    };
+  }
+
+  if (msg.includes('heic-decode')) {
+    return {
+      kind: 'heic_decode',
+      message:
+        'No se pudo decodificar esta fotografía HEIC/HEIF en este dispositivo. Inténtalo de nuevo o compártela desde el iPhone en formato «Más compatible» (JPG).',
+    };
+  }
+
+  if (msg.includes('corrupt-image') || msg.includes('está vacío')) {
+    return {
+      kind: 'corrupt',
+      message:
+        'El archivo seleccionado está vacío o dañado y no se pudo leer. Elige otra copia de la fotografía e inténtalo de nuevo.',
+    };
+  }
+
+  if (
     msg.includes('unsupported') ||
     msg.includes('not an image') ||
     msg.includes('no compatible')
@@ -788,7 +826,7 @@ export function classifyStorageError(error: unknown): ClassifiedStorageError {
     return {
       kind: 'unsupported',
       message:
-        'Este formato de archivo no pudo importarse como fotografía en este navegador.',
+        'Este formato de archivo no es compatible con el álbum. Usa fotografías JPG, PNG, WebP o HEIC/HEIF (o vídeos MP4/MOV).',
     };
   }
 
