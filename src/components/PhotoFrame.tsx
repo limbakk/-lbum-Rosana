@@ -93,6 +93,7 @@ export function PhotoFrame({
   const orientation = detectPhotoOrientation(effectiveWidth, effectiveHeight);
   const proportionalWidthExpr = getPhotoCardWidthExpression(effectiveWidth, effectiveHeight);
   const usesSharedFrameHeight = proportionalWidthExpr !== null;
+  const isLandscape = orientation === 'landscape';
 
   const showFallback = failedKey === failureSignature || Boolean(photo.loadError) || !displaySrc;
   const hasCaption = photo.caption.trim().length > 0;
@@ -171,7 +172,11 @@ export function PhotoFrame({
         usesSharedFrameHeight ? '' : PORTRAIT_CARD_CLASSES
       } ${isDragging ? 'scale-[0.97] opacity-45' : 'opacity-100'}`}
       style={
-        proportionalWidthExpr ? { width: proportionalWidthExpr } : undefined
+        proportionalWidthExpr
+          ? isLandscape
+            ? { width: proportionalWidthExpr }
+            : { width: proportionalWidthExpr, maxWidth: 'calc(100vw - 40px)' }
+          : undefined
       }
       data-testid="photo-frame"
       data-orientation={orientation}
@@ -223,9 +228,23 @@ export function PhotoFrame({
             className={`relative w-full overflow-hidden border border-ink/12 bg-surface-card p-2 transition-colors duration-200 group-hover:border-accent/42 ${
               usesSharedFrameHeight ? '' : 'aspect-[3/4]'
             }`}
-            style={usesSharedFrameHeight ? { height: 'var(--card-frame-h)' } : undefined}
+            style={
+              usesSharedFrameHeight && isLandscape
+                ? { height: 'var(--card-frame-h)' }
+                : undefined
+            }
           >
-            <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-surface-well">
+            <div
+              className="relative flex h-full w-full items-center justify-center overflow-hidden bg-surface-well"
+              style={
+                usesSharedFrameHeight && !isLandscape && effectiveWidth && effectiveHeight
+                  ? {
+                      aspectRatio: `${effectiveWidth} / ${effectiveHeight}`,
+                      maxHeight: 'calc(var(--card-frame-h) - 18px)',
+                    }
+                  : undefined
+              }
+            >
               {!showFallback ? (
                 <img
                   key={assetKey}

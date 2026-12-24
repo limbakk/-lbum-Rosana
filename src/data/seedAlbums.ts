@@ -1,7 +1,7 @@
 import type { AlbumSection } from '../types/album';
 
 export const INTRO_PORTRAIT_SRC =
-  '/src/assets/images/rosana_intro_portrait_1797678403010.jpg';
+  '/assets/aistudio/Screenshot_20261224-104352_Instagram_1_b0f9babe.png';
 
 export const SEED_ALBUMS: AlbumSection[] = [
   {

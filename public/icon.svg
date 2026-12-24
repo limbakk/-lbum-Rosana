@@ -1,10 +1,78 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" fill="#060605"/>
-  <rect x="44" y="44" width="424" height="424" fill="none" stroke="#c2a266" stroke-width="5" stroke-opacity="0.72"/>
-  <rect x="64" y="64" width="384" height="384" fill="none" stroke="#c2a266" stroke-width="2" stroke-opacity="0.34"/>
-  <!-- Corner hairlines -->
-  <path d="M28 60 V28 H60 M452 28 H484 V60 M484 452 V484 H452 M60 484 H28 V452" fill="none" stroke="#c2a266" stroke-width="4" stroke-opacity="0.88"/>
-  <!-- Editorial monogram R -->
-  <text x="256" y="328" text-anchor="middle" fill="#f2ebdc" font-family="Georgia, 'Times New Roman', serif" font-size="250" font-weight="400" letter-spacing="4">R</text>
-  <line x1="176" y1="364" x2="336" y2="364" stroke="#c2a266" stroke-width="3" stroke-opacity="0.65"/>
+  <defs>
+    <radialGradient id="heartFill" cx="50%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#211912"/>
+      <stop offset="52%" stop-color="#0f0c09"/>
+      <stop offset="100%" stop-color="#060504"/>
+    </radialGradient>
+    <linearGradient id="goldEdge" x1="15%" y1="8%" x2="85%" y2="92%">
+      <stop offset="0%" stop-color="#e8d09a"/>
+      <stop offset="45%" stop-color="#c4a262"/>
+      <stop offset="100%" stop-color="#8f703b"/>
+    </linearGradient>
+    <linearGradient id="ivoryLetter" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fbf5e8"/>
+      <stop offset="65%" stop-color="#f0e5ce"/>
+      <stop offset="100%" stop-color="#e0d0af"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer heart silhouette (transparent outside the heart) -->
+  <path
+    d="M256 462 C256 462 34 328 34 176 C34 100 94 46 164 46 C208 46 240 70 256 106 C272 70 304 46 348 46 C418 46 478 100 478 176 C478 328 256 462 256 462 Z"
+    fill="url(#heartFill)"
+    stroke="url(#goldEdge)"
+    stroke-width="15"
+    stroke-linejoin="round"
+  />
+
+  <!-- Delicate inner aged-gold filigree contour -->
+  <path
+    d="M256 436 C256 436 58 314 58 178 C58 114 109 68 168 68 C206 68 236 89 256 125 C276 89 306 68 344 68 C403 68 454 114 454 178 C454 314 256 436 256 436 Z"
+    fill="none"
+    stroke="url(#goldEdge)"
+    stroke-width="2.75"
+    stroke-opacity="0.58"
+    stroke-linejoin="round"
+  />
+
+  <!-- Classical ivory serif capital R (pure vector path, evenodd counter) -->
+  <path
+    fill="url(#ivoryLetter)"
+    fill-rule="evenodd"
+    d="M174 162
+       H262
+       C304 162 332 181 332 215
+       C332 243 313 261 282 267
+       L319 322
+       C327 334 335 339 348 339
+       V348
+       H298
+       L256 271
+       H224
+       V322
+       C224 335 230 339 245 339
+       V348
+       H174
+       V339
+       C189 339 194 335 194 322
+       V188
+       C194 175 189 171 174 171
+       Z
+       M224 174
+       V257
+       H256
+       C284 257 299 242 299 216
+       C299 189 283 174 254 174
+       Z"
+  />
+
+  <!-- Subtle aged-gold ornamental diamond beneath R -->
+  <path
+    d="M256 368 L263 376 L256 384 L249 376 Z"
+    fill="url(#goldEdge)"
+    opacity="0.88"
+  />
+  <line x1="210" y1="376" x2="238" y2="376" stroke="url(#goldEdge)" stroke-width="2.2" stroke-opacity="0.62" stroke-linecap="round"/>
+  <line x1="274" y1="376" x2="302" y2="376" stroke="url(#goldEdge)" stroke-width="2.2" stroke-opacity="0.62" stroke-linecap="round"/>
 </svg>

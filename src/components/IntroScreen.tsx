@@ -88,7 +88,7 @@ export function IntroScreen({
       {/* Cabecera editorial superior */}
       <div className="mb-3.5 flex w-full max-w-md shrink-0 flex-col items-center gap-2 text-center animate-gentle-rise">
         <span className="h-px w-14 bg-accent/45" aria-hidden="true" />
-        <p className="font-editorial text-[14.5px] sm:text-[15.5px] tracking-[0.06em] text-ink-muted [text-wrap:balance]">
+        <p className="font-editorial text-[17px] sm:text-[18.5px] tracking-[0.06em] text-ink-muted [text-wrap:balance]">
           Para Rosana, mi hermana más cercana.
         </p>
       </div>
@@ -118,7 +118,7 @@ export function IntroScreen({
               aria-hidden="true"
             />
 
-            <div className="relative aspect-[3/4] max-h-[48svh] w-full overflow-hidden border border-ink/12 bg-surface-well sm:max-h-[54svh]">
+            <div className="relative aspect-[4/5] max-h-[48svh] w-full overflow-hidden border border-ink/12 bg-surface-well sm:max-h-[54svh]">
               {!imgFailed ? (
                 <img
                   key={portraitSrc}
@@ -127,7 +127,7 @@ export function IntroScreen({
                   draggable={false}
                   referrerPolicy="no-referrer"
                   onError={() => setFailedSrc(portraitSrc)}
-                  className="h-full w-full object-cover object-center opacity-95 brightness-[0.95] contrast-[1.04]"
+                  className="h-full w-full object-contain object-center opacity-95 brightness-[0.95] contrast-[1.04]"
                 />
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">

@@ -73,6 +73,8 @@ interface ActionTargetState {
   photoIndex: number;
 }
 
+let hasPlayedAppLaunchReveal = false;
+
 export default function App() {
   const entryRoute = useMemo(() => {
     if (typeof window === 'undefined') {
@@ -87,6 +89,9 @@ export default function App() {
 
   // La portada/retrato no se muestra automáticamente al iniciar: se abre solo bajo demanda desde la cabecera.
   const [introState, setIntroState] = useState<'closed' | 'open' | 'closing'>('closed');
+  const [playLaunchReveal, setPlayLaunchReveal] = useState<boolean>(
+    () => !hasPlayedAppLaunchReveal,
+  );
   const [customWelcomePortraitUrl, setCustomWelcomePortraitUrl] = useState<string | null>(null);
   const customWelcomePortraitUrlRef = useRef<string | null>(null);
   const [isFavoritesOpen, setIsFavoritesOpen] = useState(false);
@@ -110,6 +115,17 @@ export default function App() {
 
   const privacy = usePrivacyLock();
   const ambientMusic = useAmbientMusic(appPreferences.music, privacy.isLocked);
+
+  useEffect(() => {
+    if (!playLaunchReveal || !privacy.isLoaded || privacy.isLocked) {
+      return;
+    }
+    hasPlayedAppLaunchReveal = true;
+    const timer = window.setTimeout(() => {
+      setPlayLaunchReveal(false);
+    }, 660);
+    return () => window.clearTimeout(timer);
+  }, [playLaunchReveal, privacy.isLoaded, privacy.isLocked]);
   const {
     albums,
     toast,
@@ -494,11 +510,6 @@ export default function App() {
     setPrivacySheetOpen(true);
   }, []);
 
-  const handleOpenPrivacySheet = useCallback(() => {
-    setPrivacySheetTab('pin');
-    setPrivacySheetOpen(true);
-  }, []);
-
   const favoriteEntries = useMemo(() => extractFavoritePhotos(albums), [albums]);
 
   const activeAlbum = useMemo(
@@ -776,7 +787,19 @@ export default function App() {
         />
       )}
 
-      <main className="pb-24 opacity-100" aria-hidden={isIntroOpen}>
+      {playLaunchReveal && (
+        <div
+          aria-hidden="true"
+          data-testid="app-launch-gleam"
+          className="app-launch-gleam pointer-events-none fixed inset-x-0 top-0 z-40 h-px bg-gradient-to-r from-transparent via-accent to-transparent"
+        />
+      )}
+
+      <main
+        data-launch-reveal={playLaunchReveal ? 'active' : 'done'}
+        className={`pb-24 opacity-100 ${playLaunchReveal ? 'animate-app-launch' : ''}`}
+        aria-hidden={isIntroOpen}
+      >
         <EditorialMasthead
           isFavoritesOpen={isFavoritesOpen}
           onToggleFavorites={() => {
@@ -831,25 +854,20 @@ export default function App() {
           </div>
         )}
 
-        <footer className="mx-auto mt-10 w-full max-w-[1200px] px-5 pt-10 text-center sm:px-8">
-          <span
-            className="mx-auto mb-5 block h-px w-10 bg-accent/30"
-            aria-hidden="true"
-          />
-          <p className="font-editorial text-[15px] tracking-[0.06em] text-ink-body">
-            Rosana Díaz López
-          </p>
-          <p className="mt-1.5 font-editorial text-[13.5px] italic text-ink-subtle">
-            Colección local privada
-          </p>
-          <button
-            type="button"
-            onClick={handleOpenPrivacySheet}
-            className="press-feedback mt-3 min-h-[40px] px-3 font-editorial text-[13.5px] tracking-[0.04em] text-ink-muted hover:text-accent focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        {!isFavoritesOpen && (
+          <footer
+            data-testid="album-dedication-footer"
+            className="mx-auto mt-12 w-full max-w-[1200px] px-5 pt-10 pb-6 text-center sm:px-8"
           >
-            Acceso privado, NFC y copias
-          </button>
-        </footer>
+            <span
+              className="mx-auto mb-5 block h-px w-10 bg-accent/35"
+              aria-hidden="true"
+            />
+            <p className="font-editorial text-[14px] sm:text-[15px] italic leading-relaxed tracking-[0.03em] text-accent/85 [text-wrap:balance]">
+              Creado por Rafael Guillén López, con todo mi amor.
+            </p>
+          </footer>
+        )}
       </main>
 
       <SaveFeedbackToast message={activeToast} onDismiss={handleDismissToast} />
